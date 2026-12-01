@@ -38,6 +38,11 @@ DEFAULT_DISK_USAGE_LIMIT = 0.90
 DEFAULT_DISK_USAGE_CRITICAL = 0.95
 DEFAULT_RETENTION_FLOOR_SECONDS = 5 * 60
 DEFAULT_RETENTION_MAX_SECONDS = 30 * 60
+DEFAULT_MAX_CONCURRENT_TASKS = 512
+"""同时转发的任务上限默认值。
+
+必须高于上游准入容量，否则排队会发生在代理侧而不是模型侧。
+"""
 
 # opus 转码由外部 ffmpeg 的 libopus 编码器承担（不在 PyPI 依赖范畴）
 REQUIRED_FFMPEG_ENCODER = "libopus"
@@ -65,6 +70,7 @@ class ServerEnv:
     audio_dir: str
     db_file: str
     retention: RetentionPolicy
+    max_concurrent_tasks: int
 
     def describe(self) -> list[str]:
         return [
@@ -72,6 +78,7 @@ class ServerEnv:
             f"SGLANG_URL={self.sglang_url}",
             f"AUDIO_DIR={self.audio_dir}",
             f"DB_FILE={self.db_file}",
+            f"MAX_CONCURRENT_TASKS={self.max_concurrent_tasks}",
             self.retention.describe(),
             f"Python={'.'.join(map(str, sys.version_info[:3]))}",
         ]
@@ -115,6 +122,18 @@ def _parse_seconds(name: str, raw: str, problems: list[str]) -> int | None:
     except ValueError:
         problems.append(f"{name}={raw!r} 不是整数秒")
         return None
+
+
+def _parse_positive_int(name: str, raw: str, problems: list[str]) -> int | None:
+    try:
+        value = int(raw)
+    except ValueError:
+        problems.append(f"{name}={raw!r} 不是整数")
+        return None
+    if value < 1:
+        problems.append(f"{name}={value} 必须大于 0")
+        return None
+    return value
 
 
 def _check_python(problems: list[str]) -> None:
@@ -280,6 +299,11 @@ def load_server_env() -> ServerEnv:
         _read("RETENTION_MAX_SECONDS", str(DEFAULT_RETENTION_MAX_SECONDS)),
         problems,
     )
+    max_concurrent_tasks = _parse_positive_int(
+        "MAX_CONCURRENT_TASKS",
+        _read("MAX_CONCURRENT_TASKS", str(DEFAULT_MAX_CONCURRENT_TASKS)),
+        problems,
+    )
     retention = RetentionPolicy(
         start=DEFAULT_DISK_USAGE_START if start is None else start,
         limit=DEFAULT_DISK_USAGE_LIMIT if limit is None else limit,
@@ -299,4 +323,9 @@ def load_server_env() -> ServerEnv:
         audio_dir=audio_dir,
         db_file=db_file,
         retention=retention,
+        max_concurrent_tasks=(
+            DEFAULT_MAX_CONCURRENT_TASKS
+            if max_concurrent_tasks is None
+            else max_concurrent_tasks
+        ),
     )

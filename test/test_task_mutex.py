@@ -34,10 +34,10 @@ def test_same_task_never_runs_twice_concurrently(isolated_main, monkeypatch):
 
     monkeypatch.setattr(main, "_run_tts_task", slow)
 
-    first = threading.Thread(target=main.hard_tts_work, args=("same", b'{"v":1}'))
+    first = threading.Thread(target=main._hard_tts_work_blocking, args=("same", b'{"v":1}'))
     first.start()
     time.sleep(0.1)
-    main.hard_tts_work("same", b'{"v":2}')   # 应记为待重跑并返回
+    main._hard_tts_work_blocking("same", b'{"v":2}')   # 应记为待重跑并返回
     release.set()
     first.join(timeout=5)
 
@@ -57,10 +57,10 @@ def test_later_submission_is_rerun_with_its_own_body(isolated_main, monkeypatch)
 
     monkeypatch.setattr(main, "_run_tts_task", slow)
 
-    first = threading.Thread(target=main.hard_tts_work, args=("same", b'{"v":1}'))
+    first = threading.Thread(target=main._hard_tts_work_blocking, args=("same", b'{"v":1}'))
     first.start()
     time.sleep(0.1)
-    main.hard_tts_work("same", b'{"v":2}')
+    main._hard_tts_work_blocking("same", b'{"v":2}')
     gate.set()
     first.join(timeout=5)
 
@@ -79,11 +79,11 @@ def test_rerun_uses_latest_body_when_submitted_many_times(isolated_main, monkeyp
 
     monkeypatch.setattr(main, "_run_tts_task", slow)
 
-    first = threading.Thread(target=main.hard_tts_work, args=("same", b'{"v":1}'))
+    first = threading.Thread(target=main._hard_tts_work_blocking, args=("same", b'{"v":1}'))
     first.start()
     time.sleep(0.1)
     for version in (2, 3, 4):
-        main.hard_tts_work("same", f'{{"v":{version}}}'.encode())
+        main._hard_tts_work_blocking("same", f'{{"v":{version}}}'.encode())
     gate.set()
     first.join(timeout=5)
 
@@ -100,13 +100,13 @@ def test_task_slot_is_released_after_failure(isolated_main, monkeypatch):
     monkeypatch.setattr(main, "_run_tts_task", boom)
 
     try:
-        main.hard_tts_work("retry-me", b"{}")
+        main._hard_tts_work_blocking("retry-me", b"{}")
     except RuntimeError:
         pass
 
     ran = []
     monkeypatch.setattr(main, "_run_tts_task", lambda task_id, body: ran.append(task_id))
-    main.hard_tts_work("retry-me", b"{}")
+    main._hard_tts_work_blocking("retry-me", b"{}")
 
     assert ran == ["retry-me"]
 
@@ -123,7 +123,7 @@ def test_different_task_ids_run_concurrently(isolated_main, monkeypatch):
     monkeypatch.setattr(main, "_run_tts_task", work)
 
     threads = [
-        threading.Thread(target=main.hard_tts_work, args=(f"t{index}", b"{}"))
+        threading.Thread(target=main._hard_tts_work_blocking, args=(f"t{index}", b"{}"))
         for index in range(3)
     ]
     for thread in threads:
@@ -154,14 +154,14 @@ def test_failure_with_queued_rerun_releases_the_slot(isolated_main, monkeypatch)
 
     def run_first():
         try:
-            main.hard_tts_work("hazard", b'{"v":1}')
+            main._hard_tts_work_blocking("hazard", b'{"v":1}')
         except RuntimeError as error:
             raised.append(error)
 
     first = threading.Thread(target=run_first)
     first.start()
     time.sleep(0.1)
-    main.hard_tts_work("hazard", b'{"v":2}')   # 排队待重跑
+    main._hard_tts_work_blocking("hazard", b'{"v":2}')   # 排队待重跑
     gate.set()
     first.join(timeout=5)
 
@@ -170,7 +170,7 @@ def test_failure_with_queued_rerun_releases_the_slot(isolated_main, monkeypatch)
     assert "hazard" not in main._pending_rerun
 
     # 关键断言：之后再提交必须真的执行，而不是被当成「已在跑」
-    main.hard_tts_work("hazard", b'{"v":3}')
+    main._hard_tts_work_blocking("hazard", b'{"v":3}')
     assert attempts[-1] == b'{"v":3}'
 
 
@@ -182,11 +182,11 @@ def test_rerun_rounds_are_capped(isolated_main, monkeypatch):
     def always_resubmit(task_id, raw_body):
         rounds.append(raw_body)
         # 每一轮执行期间都再提交一次：模拟调用方持续重试
-        main.hard_tts_work(task_id, f'{{"v":{len(rounds)}}}'.encode())
+        main._hard_tts_work_blocking(task_id, f'{{"v":{len(rounds)}}}'.encode())
 
     monkeypatch.setattr(main, "_run_tts_task", always_resubmit)
 
-    main.hard_tts_work("spam", b'{"v":0}')
+    main._hard_tts_work_blocking("spam", b'{"v":0}')
 
     assert len(rounds) == main.MAX_RERUN_ROUNDS
     assert "spam" not in main._running_task_ids

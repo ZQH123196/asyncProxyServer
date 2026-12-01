@@ -25,14 +25,14 @@ def test_resubmit_while_running_does_not_leave_task_pending(isolated_main, monke
         conn.execute("INSERT OR REPLACE INTO tasks VALUES ('dup', 'pending', NULL)")
         conn.commit()
 
-    first = threading.Thread(target=main.hard_tts_work, args=("dup", b'{"v":1}'))
+    first = threading.Thread(target=main._hard_tts_work_blocking, args=("dup", b'{"v":1}'))
     first.start()
     time.sleep(0.1)
     # 模拟第二次提交：接口把行重置为 pending，并派发第二个执行体
     with main._db() as conn:
         conn.execute("INSERT OR REPLACE INTO tasks VALUES ('dup', 'pending', NULL)")
         conn.commit()
-    main.hard_tts_work("dup", b'{"v":2}')
+    main._hard_tts_work_blocking("dup", b'{"v":2}')
     gate.set()
     first.join(timeout=5)
 

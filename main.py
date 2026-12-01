@@ -8,10 +8,10 @@ import shutil
 import sys
 import subprocess
 import requests
-import anyio.to_thread
 import asyncio
 import threading
 from contextlib import asynccontextmanager
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from urllib.parse import quote
 from fastapi import FastAPI, BackgroundTasks, HTTPException, Request
@@ -33,7 +33,6 @@ SNAPSHOT_INTERVAL = 30   # 运行中任务快照打印间隔：30秒
 IDLE_HEARTBEAT_INTERVAL = 5 * 60  # 待机心跳打印间隔：5分钟
 TTS_MAX_RETRIES = 3      # TTS 生成最大重试次数（含首次）
 ENCODE_CONCURRENCY = max(1, os.cpu_count() // 10)  # opus 编码并发上限：CPU 密集，限为核数 1/10 向下取整（至少 1）
-THREADPOOL_SIZE = 64     # anyio 线程池上限（默认 40）：状态查询与后台任务共用，显式抬高
 REDISPATCH_WORKERS = 16  # 重启恢复时的重派发线程数：只决定同时挂起的上游请求数
 MAX_RERUN_ROUNDS = 3     # 同一 task_id 因重复提交而接着跑的轮数上限：防调用方疯狂重试占住线程
 OPUS_SAMPLE_RATE = 48000  # opus 产物采样率：与仓库交付音轨一致，显式钉住，不靠 libopus 隐式行为
@@ -144,6 +143,18 @@ AUDIO_DIR = SERVER_ENV.audio_dir
 DB_FILE = SERVER_ENV.db_file
 SGLANG_URL = SERVER_ENV.sglang_url
 RETENTION = SERVER_ENV.retention
+MAX_CONCURRENT_TASKS = SERVER_ENV.max_concurrent_tasks
+"""同时转发的任务上限。
+
+转发端不设 64 这类人工小上限：容量必须高于上游准入，排队才会发生在模型侧。
+真正的闸门是上游 sglang 的容量准入，不是这里。"""
+_TASK_EXECUTOR = ThreadPoolExecutor(
+    max_workers=MAX_CONCURRENT_TASKS, thread_name_prefix="tts-task"
+)
+"""阻塞任务专用执行器。
+
+任务体是 requests 与 ffmpeg 的阻塞调用，只能跑在线程里；放到独立执行器上，
+事件循环不被占，并发也不再受 anyio 默认线程池（40）约束。"""
 CLEANUP_INTERVAL = 60  # 清理巡检间隔：60 秒
 AUDIO_EXTS = (".wav", ".opus", ".txt", ".req")
 """产物目录中受清理策略管辖的扩展名。
@@ -382,8 +393,6 @@ async def snapshot_running_tasks_loop():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # 默认 40，状态查询与 BackgroundTasks 同步任务共用；抬高到 THREADPOOL_SIZE
-    anyio.to_thread.current_default_thread_limiter().total_tokens = THREADPOOL_SIZE
     _dispatch_resumed_tasks()
     cleanup_task = asyncio.create_task(cleanup_loop())
     snapshot_task = asyncio.create_task(snapshot_running_tasks_loop())
@@ -396,7 +405,7 @@ async def lifespan(app: FastAPI):
 def _dispatch_resumed_tasks() -> None:
     """把重启恢复的任务重新派发出去。
 
-    与正常提交共用 hard_tts_work，区别只是入队时机在 lifespan 而非请求里。
+与正常提交共用 hard_tts_work，区别只是入队时机在 lifespan 而非请求里。
     仍读不到请求体的任务在 init_db 里已经判 failed，不会进这里。
 
     重启时可能一次恢复上百个任务。这里用固定大小的线程池消费，不按任务数起线程：
@@ -419,7 +428,7 @@ def _dispatch_resumed_tasks() -> None:
             raw_body = _load_request_body(task_id)
             if raw_body is None:
                 continue
-            hard_tts_work(task_id, raw_body)
+            _hard_tts_work_blocking(task_id, raw_body)
 
     for index in range(workers):
         threading.Thread(target=worker, name=f"redispatch-{index}", daemon=True).start()
@@ -693,7 +702,19 @@ def _encode_opus(raw_wav_path: str, opus_path: str) -> None:
         raise RuntimeError("opus 产物未生成")
 
 
-def hard_tts_work(task_id: str, raw_body: bytes):
+async def hard_tts_work(task_id: str, raw_body: bytes) -> None:
+    """转发任务的异步入口。
+
+    任务体是阻塞调用（requests + ffmpeg），这里交给专用执行器等它跑完。
+    这样事件循环不被占住，同时不再有任何 64 这类人工并发上限。
+    """
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(
+        _TASK_EXECUTOR, _hard_tts_work_blocking, task_id, raw_body
+    )
+
+
+def _hard_tts_work_blocking(task_id: str, raw_body: bytes):
     """执行一个 TTS 任务：生成 → 质检（带重试）→ 编码 opus → 回写状态。
 
     同一 task_id 同时只允许一个执行体：提交接口与重启重派是两条独立进入路径，

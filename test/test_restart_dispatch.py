@@ -79,7 +79,7 @@ def test_dispatch_runs_every_queued_task(isolated_main, monkeypatch):
         if len(done) == 3:
             finished.set()
 
-    monkeypatch.setattr(main, "hard_tts_work", fake_work)
+    monkeypatch.setattr(main, "_hard_tts_work_blocking", fake_work)
     for index in range(3):
         _write_req(main, f"t{index}", f'{{"input":"{index}"}}'.encode())
         main._REDISPATCH_QUEUE.append(f"t{index}")
