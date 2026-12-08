@@ -6,6 +6,8 @@
 - 轮询：`GET /v1/audio/async/status/{task_id}`，或批量 `POST /v1/audio/async/status/batch`。
 - 下载：成功后 `result` 是 `/download/<task_id>.opus`。
 
+同一套操作另有 WebSocket 入口，见下文「WebSocket 入口」。
+
 上游是 SGLang-Omni 的 OpenAI 兼容语音端点。产物经 ffmpeg 的 libopus 编码成 opus，采样率固定 48 kHz（`OPUS_SAMPLE_RATE`）。
 
 ## 安装与启动（生产唯一入口）
@@ -34,13 +36,44 @@
   日志也不进 `~/.pm2/logs/`。
 - 禁止 `pm2 start` 其他入口或加多余的 python 参数。启动脚本里的那条命令是唯一写法的来源。
 
+### WebSocket 入口
+
+WS 入口挂在与 HTTP 同一个应用上，路径 `/ws`，共用同一个 host 与 port。
+一帧 = JSON 头 + 可选二进制体，整条作为**一次二进制发送**。
+
+| 操作 | 入参 | 出参 |
+|---|---|---|
+| `submit` | `meta.task_id` + 二进制体（请求体） | `{taskId, status}` |
+| `query` | `meta.task_id` | `{task_id, status, result, error}` |
+| `queryBatch` | 二进制体 `{"task_ids": [...]}`（任务号在体里，不在帧头） | `{results: [...]}` |
+| `download` | `meta.path`（URL 路径，如 `/download/xx.opus`；百分号编码由服务端解码） | 分块推送，最后一块 `end: true` |
+| `ping` | — | `{op: "pong"}` |
+
+请求头的形状：
+
+```json
+{"v": 1, "id": "<客户端编号>", "op": "submit", "meta": {"task_id": "t-1"}, "length": 18}
+```
+
+随后紧跟 `length` 字节的二进制体；无体请求 `length` 为 0。响应可乱序，靠 `id` 关联。
+`length` 与实际载荷不符即拒收，响应 `status: "error"`、`error: "bad_frame"`，不进入业务。
+处理函数抛异常时同样回错误帧：`status: "error"`，`error` 是可读原因 ——
+请求级拒绝（`ValueError`）用异常原文，其余只报 `internal_error`，堆栈与本机路径只进服务端日志。
+错误帧带被拒请求的 `id`，客户端据此立刻失败，不必等到超时。
+
+服务端不主动发心跳，心跳由客户端发 `ping`。
+
+`ws_endpoint.py` 是纯网络层，与另一台服务上的同名文件逐字相同；
+对侧 `alignServer/test/test_ws_endpoint_parity.py` 断言两份文件逐字节相同。
+本服务特有的操作集在 `ws_operations.py`。
+
 ### 依赖与运行期前置
 
 装环境之外，服务自己还会在启动期校验下面这些项，任一不通过即拒绝启动并一次性报完：
 
 - `ffmpeg` 存在且编译了 `libopus` 编码器（不在 PyPI 依赖范畴，需系统包管理器安装）。
 - Python ≥ 3.11。
-- `AUDIO_DIR` / `DB_FILE` 可创建且可写。
+- `AUDIO_DIR` 可创建且可写。
 - 已装包版本与 `uv.lock` 一致。
 
 上游 TTS 服务需另行部署，本服务只是它的异步代理层。脚本全流程无交互，可在 CI 或容器里重跑。
@@ -54,7 +87,6 @@
 | `HOST` / `PORT` | `0.0.0.0` / `6006` | 监听地址 |
 | `SGLANG_URL` | `http://localhost:8000/v1/audio/speech` | 上游端点，必须写完整 http(s) 地址 |
 | `AUDIO_DIR` | `static_audio` | 产物目录，启动期校验存在且可写 |
-| `DB_FILE` | `tts_tasks.db` | SQLite 任务库 |
 | `DISK_USAGE_START` | `0.80` | 起压线：已用率不高于此值时，成功产物不按时间删 |
 | `DISK_USAGE_LIMIT` | `0.90` | 保留时间降到下限的已用率 |
 | `DISK_USAGE_CRITICAL` | `0.95` | 强制回收线：超过后删到回落到 `DISK_USAGE_LIMIT` |
@@ -77,7 +109,7 @@ uv lock --index-url https://pypi.org/simple
 配置不合法或运行前置缺失时，**一次性报完所有问题**并拒绝启动，不会拖到某个 TTS 任务中途才炸：
 
 - `PORT` 范围、`SGLANG_URL` 形态
-- `AUDIO_DIR` / `DB_FILE` 所在目录可创建且可写
+- `AUDIO_DIR` 所在目录可创建且可写
 - ffmpeg 存在**且编译了 libopus 编码器**——否则首个任务才会失败
 - Python 版本下限
 - 已装包的版本与 `uv.lock` 一致（绕开锁装过包会在这里被抓住）
@@ -132,21 +164,10 @@ uv run pytest -q
 | `success` | 完成，`result` 是 opus 下载路径 |
 | `failed` | 失败，`result` 是原因 |
 
-进程重启时，残留的 `pending` / `processing` 任务按**上游可达性**裁决：
-
-1. 启动时探测 `SGLANG_URL`（2 秒超时）。只有连不上（连接被拒 / DNS 失败 / 超时）判不可达；
-   收到任何 HTTP 响应（含 404 / 405 / 503）都算可达——上游加载模型期间回 503 是常态。
-2. 上游可达：恢复为 `pending` 并重新派发。调用方仍在等，判死会让它整批重提，形成启动风暴。
-3. 上游不可达：标 `failed`（`result=server restarted`）。整条链路都不在，重派只会立刻再失败。
-
-重新派发需要原始请求体，所以提交时先把它落盘到 `AUDIO_DIR/<task_id>.req`。
-没有 `.req` 的遗留任务（旧版本提交的、或已被清理）判 `failed`（`result=server restarted (request body missing)`），
-不会永远停在 `pending`。
-
-`.req` 与 `.txt` / `.wav` / `.opus` 一样受清理策略管辖。
-写入走 `<task_id>.req.tmp.<pid>.<tid>` 再改名；进程被 kill 留下的半截临时文件在下次启动时清掉。
-判据是修改时间超过 `STALE_TEMP_SECONDS`（1 小时），不按进程号探活——
-Windows 上 `os.kill(pid, 0)` 会真的终止进程，pid 复用时可能杀到无关进程。
+任务状态只存在进程内存的字典里，进程重启即丢。没有落盘，也没有重启恢复：
+本项目只缓存可复用产物，不承担「可恢复的产物生产」。
+重启后查询任何任务号都返回 `failed`（`result=Task not found`），不会按旧请求体重派。
+同 `task_id` 重复提交把任务重置为 `pending` 并重新派发，旧结果被清掉。
 
 清理策略由磁盘用量驱动，每 60 秒巡检一次。用量取 `AUDIO_DIR` 所在文件系统的**整体**已用率。
 
@@ -166,11 +187,11 @@ Windows 上 `os.kill(pid, 0)` 会真的终止进程，pid 复用时可能杀到�
 
 ## 同一 task_id 的执行互斥
 
-同一 `task_id` 同时只允许一个执行体。提交接口与重启重派是两条独立进入路径，都在写
+同一 `task_id` 同时只允许一个执行体。重复提交会派发新的执行体，两个执行体都在写
 `<task_id>.wav` / `.opus`，并发重入会让产物互相覆盖。
 
 执行中再次提交同一 `task_id` 时，最新请求体被记为待重跑，由当前执行体跑完后接着跑一轮
-（日志 `task_queued_after_running` / `task_rerun`）。不丢弃后到者：提交接口已把库里的行重置为
+（日志 `task_queued_after_running` / `task_rerun`）。不丢弃后到者：提交接口已把任务重置为
 `pending`，丢弃会让它永远停在 `pending`。
 
 接着跑的轮数上限 `MAX_RERUN_ROUNDS`（3 轮）。超出后释放并记 `task_rerun_capped`，
@@ -200,7 +221,6 @@ asyncProxyServer/
 ├── main.py                    FastAPI 入口与启动期检查
 ├── env_config.py              配置与依赖锁检查
 ├── log_sink.py                日志折行渲染 + 有界队列批量落盘
-├── restart_recovery.py        重启残留任务的裁决（纯函数 + 一条 UPDATE）
 ├── retention.py               磁盘用量 → 保留时间映射（纯函数）
 ├── tts_quality.py             时长挤碎 / 拉伸检测
 ├── conftest.py                让 test/ 下的测试能导入项目根模块
@@ -212,14 +232,12 @@ asyncProxyServer/
     ├── test_env_config.py     单测
     ├── test_log_format.py
     ├── test_log_sink.py
-    ├── test_request_body_sweep.py
-    ├── test_restart_dispatch.py
-    ├── test_restart_recovery.py
+    ├── test_no_persistence.py
     ├── test_retention.py      单测
     ├── test_stuck_pending.py
     ├── test_task_mutex.py
+    ├── test_task_store.py     任务字典：提交幂等、查询、并发安全
     ├── test_tts_quality.py
-    ├── test_upstream_probe.py
     ├── __init__.py
     ├── testAsync.sh           端到端冒烟（需服务与上游均已起）
     └── testAsync6k.sh

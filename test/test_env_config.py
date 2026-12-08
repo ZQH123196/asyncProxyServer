@@ -19,7 +19,6 @@ ENV_VARS = (
     "PORT",
     "SGLANG_URL",
     "AUDIO_DIR",
-    "DB_FILE",
     "DISK_USAGE_START",
     "DISK_USAGE_LIMIT",
     "DISK_USAGE_CRITICAL",
@@ -42,7 +41,6 @@ class EnvConfigTests(unittest.TestCase):
     def _load(self, **overrides):
         env = {k: str(v) for k, v in overrides.items() if v is not None}
         env.setdefault("AUDIO_DIR", str(Path(self.tmp.name) / "audio"))
-        env.setdefault("DB_FILE", str(Path(self.tmp.name) / "tasks.db"))
         os.environ.update(env)
         # 除「缺 ffmpeg」那一条外，成功路径都默认 ffmpeg 存在：它不在 PyPI 依赖范畴，
         # 是否装在开发机上与本组用例的被测对象无关，让测试依赖宿主机只会造成无关的红。
@@ -94,17 +92,11 @@ class EnvConfigTests(unittest.TestCase):
             self._load(AUDIO_DIR=str(blocker / "audio"))
         self.assertIn("AUDIO_DIR", "；".join(ctx.exception.problems))
 
-    def test_db_file_pointing_at_a_directory_rejects_startup(self):
-        # Arrange：DB_FILE 路径已被同名目录占据，SQLite 会在首个任务才失败
-        occupied = Path(self.tmp.name) / "occupied.db"
-        occupied.mkdir()
+    def test_task_store_is_not_configurable(self):
+        # 任务状态只在进程内存里，没有任何落盘路径可配。
+        env = self._load()
 
-        # Act & Assert
-        with self.assertRaises(StartupConfigError) as ctx:
-            self._load(DB_FILE=str(occupied))
-        joined = "；".join(ctx.exception.problems)
-        self.assertIn("DB_FILE", joined)
-        self.assertIn("目录", joined)
+        self.assertFalse(hasattr(env, "db_file"))
 
     def test_valid_startup_config_resolves_defaults_and_creates_audio_dir(self):
         # Act

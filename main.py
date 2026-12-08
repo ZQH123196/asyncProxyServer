@@ -1,6 +1,4 @@
 import json
-import queue
-import sqlite3
 import time
 import os
 import re
@@ -13,14 +11,18 @@ import threading
 from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from urllib.parse import quote
-from fastapi import FastAPI, BackgroundTasks, HTTPException, Request
+from pathlib import Path
+from urllib.parse import quote, unquote
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from starlette.requests import ClientDisconnect
 from env_config import StartupConfigError, check_lockfile, load_server_env
 from log_sink import AsyncLineSink, format_event
-from restart_recovery import RESTARTED_RESULT, recover_interrupted_tasks
 from retention import is_expired
+import executor
+import task_store
+import ws_endpoint
+import ws_operations
 from tts_quality import assess_tts_audio_duration, generate_with_quality_retry
 
 # 落盘缓冲由 AsyncLineSink 统一控制：日志经有界队列交给后台线程攒批写。
@@ -33,34 +35,46 @@ SNAPSHOT_INTERVAL = 30   # 运行中任务快照打印间隔：30秒
 IDLE_HEARTBEAT_INTERVAL = 5 * 60  # 待机心跳打印间隔：5分钟
 TTS_MAX_RETRIES = 3      # TTS 生成最大重试次数（含首次）
 ENCODE_CONCURRENCY = max(1, os.cpu_count() // 10)  # opus 编码并发上限：CPU 密集，限为核数 1/10 向下取整（至少 1）
-REDISPATCH_WORKERS = 16  # 重启恢复时的重派发线程数：只决定同时挂起的上游请求数
 MAX_RERUN_ROUNDS = 3     # 同一 task_id 因重复提交而接着跑的轮数上限：防调用方疯狂重试占住线程
 OPUS_SAMPLE_RATE = 48000  # opus 产物采样率：与仓库交付音轨一致，显式钉住，不靠 libopus 隐式行为
 
 _encode_semaphore = threading.Semaphore(ENCODE_CONCURRENCY)
 
-_running_task_ids: set[str] = set()
-"""正在执行的 task_id。同一 task_id 同时只允许一个执行体。
-
-同一 task_id 有两条进入路径：提交接口的 BackgroundTasks，以及重启后的重新派发。
-`INSERT OR REPLACE` 只重置库里的行，不会终止已在跑的旧线程；
-两条路径都写 `<id>.txt/.wav/.opus`，并发重入会让产物互相覆盖。
-"""
-_pending_rerun: dict[str, bytes] = {}
-"""执行中又被提交的 task_id 及其最新请求体。
-
-后到者不能直接丢弃：提交接口已经把库里的行重置成 pending，而先到者收尾时会写
-自己的终态覆盖它。丢掉就等于「这次提交没人服务、库里却永远 pending」。
-这里记下最新请求体，先到者结束后由它接着跑一轮。
-"""
-_running_lock = threading.Lock()
-
+TASK_NOT_FOUND_RESULT = task_store.TASK_NOT_FOUND_RESULT
+"""查询不到任务时的 result。原样取自应用层，保持对外响应不变。"""
 
 NOT_STARTED = "not_started"
 """`_begin_task` 的返回值：本次由调用方执行。"""
 
 ALREADY_RUNNING = "already_running"
 """`_begin_task` 的返回值：已在跑，本次请求体已记为待重跑。"""
+
+_TASKS = task_store.TaskStore()
+"""任务表。应用层唯一实例，进程内共享。"""
+
+
+def _query_task(task_id: str) -> dict:
+    return _TASKS.query(task_id).as_mapping()
+
+
+def _query_tasks(task_ids: list[str]) -> list[dict]:
+    return [record.as_mapping() for record in _TASKS.query_many(task_ids)]
+
+
+_running_task_ids: set[str] = set()
+"""正在执行的 task_id。同一 task_id 同时只允许一个执行体。
+
+提交接口把任务重置为待执行后立即派发，不会终止已在跑的旧线程；
+两个执行体都写 `<id>.txt/.wav/.opus`，并发重入会让产物互相覆盖。
+"""
+_pending_rerun: dict[str, bytes] = {}
+"""执行中又被提交的 task_id 及其最新请求体。
+
+后到者不能直接丢弃：提交接口已经把任务重置成 pending，而先到者收尾时会写
+自己的终态覆盖它。丢掉就等于「这次提交没人服务、库里却永远 pending」。
+这里记下最新请求体，先到者结束后由它接着跑一轮。
+"""
+_running_lock = threading.Lock()
 
 
 def _begin_task(task_id: str, raw_body: bytes) -> str:
@@ -102,14 +116,6 @@ def _now() -> str:
     return time.strftime("%H:%M:%S")
 
 
-_REDISPATCH_QUEUE: list[str] = []
-"""重启恢复后待重新派发的 task_id。
-
-import 期只收集，不启动线程：此时 FastAPI 尚未就绪，事件循环还没跑起来。
-派发在 lifespan 启动阶段做，与正常提交走同一条 hard_tts_work 路径。
-"""
-
-
 _LOG_SINK = AsyncLineSink()
 
 
@@ -132,6 +138,11 @@ try:
     # 依赖锁比对读的是已装环境，故与配置校验分开调用、汇总报错：
     # 混进 load_server_env 会让该函数的单测依赖完整安装。
     check_lockfile(_startup_problems)
+    try:
+        import websockets  # noqa: F401  只用于确认依赖在位
+    except ModuleNotFoundError:
+        # WS 入口是长期接口，缺依赖时宁可启动失败，也不留「服务起来了但 WS 不可用」。
+        _startup_problems.append("缺少 websockets 依赖，WS 入口无法提供；请执行 `uv sync --frozen`")
     if _startup_problems:
         raise StartupConfigError(_startup_problems)
 except StartupConfigError as config_error:
@@ -140,14 +151,13 @@ except StartupConfigError as config_error:
     sys.exit(1)
 
 AUDIO_DIR = SERVER_ENV.audio_dir
-DB_FILE = SERVER_ENV.db_file
 SGLANG_URL = SERVER_ENV.sglang_url
 RETENTION = SERVER_ENV.retention
 MAX_CONCURRENT_TASKS = SERVER_ENV.max_concurrent_tasks
 """同时转发的任务上限。
 
 转发端不设 64 这类人工小上限：容量必须高于上游准入，排队才会发生在模型侧。
-真正的闸门是上游 sglang 的容量准入，不是这里。"""
+真正的并发限制在上游 sglang 的容量准入，不是这里。"""
 _TASK_EXECUTOR = ThreadPoolExecutor(
     max_workers=MAX_CONCURRENT_TASKS, thread_name_prefix="tts-task"
 )
@@ -156,10 +166,9 @@ _TASK_EXECUTOR = ThreadPoolExecutor(
 任务体是 requests 与 ffmpeg 的阻塞调用，只能跑在线程里；放到独立执行器上，
 事件循环不被占，并发也不再受 anyio 默认线程池（40）约束。"""
 CLEANUP_INTERVAL = 60  # 清理巡检间隔：60 秒
-AUDIO_EXTS = (".wav", ".opus", ".txt", ".req")
+AUDIO_EXTS = (".wav", ".opus", ".txt")
 """产物目录中受清理策略管辖的扩展名。
 
-`.req` 是提交时落盘的原始请求体，重启恢复要读它。必须入册，否则会永久堆积。
 清理时它与同名 .txt 一样按任务 status 判定（见 _scan_artifacts）。
 """
 log_event("startup_config", config=SERVER_ENV.describe())
@@ -180,7 +189,7 @@ def _sanitize_task_id(raw: str) -> str:
 
 
 # ==========================================
-# 清理后台守护任务（只读 DB，不修改任务状态）
+# 清理后台守护任务（只读任务字典，不修改任务状态）
 # ==========================================
 @dataclass(frozen=True)
 class _Artifact:
@@ -195,16 +204,10 @@ class _Artifact:
 
 
 def _task_ids_by_status() -> tuple[set[str], set[str]]:
-    """读一次任务状态，返回（失败任务, 在跑任务）两个集合。
-
-    只取三种状态：tasks 表没有删除路径，全表拉取会随运行时长无限变慢。
-    """
-    with _db() as conn:
-        rows = conn.execute(
-            "SELECT task_id, status FROM tasks WHERE status IN ('failed','pending','processing')"
-        ).fetchall()
-    failed = {task_id for task_id, status in rows if status == "failed"}
-    active = {task_id for task_id, status in rows if status in ("pending", "processing")}
+    """读一次任务状态，返回（失败任务, 执行中任务）两个集合。"""
+    records = _query_tasks(_TASKS.task_ids())
+    failed = {r["task_id"] for r in records if r["status"] == "failed"}
+    active = {r["task_id"] for r in records if r["status"] in ("pending", "processing")}
     return failed, active
 
 
@@ -278,7 +281,7 @@ def _cleanup_once() -> float:
 
     candidates = [a for a in artifacts if is_expired(a.failed, a.mtime, now, retention)]
     if candidates:
-        # 扫描与删除之间可能有人用同一 task_id 重新提交（INSERT OR REPLACE），
+        # 扫描与删除之间可能有人用同一 task_id 重新提交，
         # 新任务会立刻写同名 .txt/.wav。删前重读一次在跑集合，缩小这个窗口。
         _, active_now = _task_ids_by_status()
         candidates = [a for a in candidates if a.task_id not in active_now]
@@ -368,19 +371,20 @@ async def cleanup_loop():
 
 
 async def snapshot_running_tasks_loop():
-    """周期性查询 DB，把正在运行的任务 (pending/processing) 以多行列表方式打印。
+    """周期性查询任务字典，把执行中的任务 (pending/processing) 以多行列表方式打印。
 
     每个任务一个对象，整体作为数组输出，绝不叠在一行，方便像列表一样浏览。
-    只读 DB，不修改状态。
+    只读任务字典，不修改状态。
     """
     while True:
         interval = SNAPSHOT_INTERVAL
         try:
-            with _db() as conn:
-                rows = conn.execute(
-                    "SELECT task_id, status FROM tasks WHERE status IN ('pending','processing')"
-                ).fetchall()
-            tasks = [{"task_id": tid, "status": st} for tid, st in rows]
+            records = _query_tasks(_TASKS.task_ids())
+            tasks = [
+                {"task_id": r["task_id"], "status": r["status"]}
+                for r in records
+                if r["status"] in ("pending", "processing")
+            ]
             if tasks:
                 log_event("running_tasks_snapshot", count=len(tasks), tasks=tasks)
             else:
@@ -393,7 +397,6 @@ async def snapshot_running_tasks_loop():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    _dispatch_resumed_tasks()
     cleanup_task = asyncio.create_task(cleanup_loop())
     snapshot_task = asyncio.create_task(snapshot_running_tasks_loop())
     yield
@@ -402,215 +405,9 @@ async def lifespan(app: FastAPI):
     _LOG_SINK.close()
 
 
-def _dispatch_resumed_tasks() -> None:
-    """把重启恢复的任务重新派发出去。
-
-与正常提交共用 hard_tts_work，区别只是入队时机在 lifespan 而非请求里。
-    仍读不到请求体的任务在 init_db 里已经判 failed，不会进这里。
-
-    重启时可能一次恢复上百个任务。这里用固定大小的线程池消费，不按任务数起线程：
-    上游 TTS 本身是串行队列，起再多线程也只是在 requests.post 上等待。
-    线程池大小取 REDISPATCH_WORKERS，与 ENCODE_CONCURRENCY 无关。
-    """
-    task_ids = list(_REDISPATCH_QUEUE)
-    _REDISPATCH_QUEUE.clear()
-    if not task_ids:
-        return
-
-    workers = min(REDISPATCH_WORKERS, len(task_ids))
-    pending: queue.SimpleQueue[str | None] = queue.SimpleQueue()
-
-    def worker() -> None:
-        while True:
-            task_id = pending.get()
-            if task_id is None:
-                return
-            raw_body = _load_request_body(task_id)
-            if raw_body is None:
-                continue
-            _hard_tts_work_blocking(task_id, raw_body)
-
-    for index in range(workers):
-        threading.Thread(target=worker, name=f"redispatch-{index}", daemon=True).start()
-    for task_id in task_ids:
-        pending.put(task_id)
-    for _ in range(workers):
-        pending.put(None)
-
-
-# ==========================================
-_DB_LOCAL = threading.local()
-
-
-def _db() -> sqlite3.Connection:
-    """每线程复用一个 SQLite 连接。
-
-    WAL：读写不互斥，状态轮询/快照查询不再被任务状态写入挡住；
-    timeout=5：锁冲突时等待而非直接抛 database is locked（
-    否则任务实际成功却被误标 failed）。
-    """
-    conn = getattr(_DB_LOCAL, "conn", None)
-    if conn is None:
-        conn = sqlite3.connect(DB_FILE, timeout=5)
-        conn.execute("PRAGMA journal_mode=WAL")
-        _DB_LOCAL.conn = conn
-    return conn
-
-
-def _upstream_reachable(timeout: float = 2.0) -> bool:
-    """探测上游 TTS 端点是否可达。
-
-    判据是「上游进程活着、能收下请求」，不是「现在能出音频」：
-    收到任何 HTTP 响应（含 404 / 405 / 503）都算可达 —— 上游加载模型期间回 503 是常态，
-    此时把它判死会让残留任务全部 failed，调用方整批重提，正是要消灭的启动风暴。
-    只有连不上（连接被拒 / DNS 失败 / 超时）才算不可达。
-    """
-    try:
-        with requests.get(SGLANG_URL, timeout=timeout, stream=True) as response:
-            return response.status_code > 0
-    except requests.RequestException:
-        return False
-
-
-STALE_TEMP_SECONDS = 3600
-"""临时请求体文件超过这个年龄即视为上次进程的残留。正常写入是毫秒级。"""
-
-REQUEST_BODY_SUFFIX = ".req"
-REQUEST_BODY_TEMP_SUFFIX = ".req.tmp"
-
-
-def _request_body_path(task_id: str) -> str:
-    return os.path.join(AUDIO_DIR, f"{task_id}{REQUEST_BODY_SUFFIX}")
-
-
-def _request_body_temp_path(task_id: str) -> str:
-    """临时文件名带上进程号与线程号。
-
-    同一 task_id 本来就被执行体互斥保护，带上这两个号是为了让清理逻辑能分辨
-    「本次进程正在写的临时文件」与「上个进程被 kill 留下的残留」。
-    """
-    return os.path.join(
-        AUDIO_DIR,
-        f"{task_id}{REQUEST_BODY_TEMP_SUFFIX}.{os.getpid()}.{threading.get_ident()}",
-    )
-
-
-def _persist_request_body(task_id: str, raw_body: bytes) -> None:
-    """把原始请求体写到产物目录，供重启后重新派发。
-
-    先写临时文件再改名：崩溃时不会留下半截请求体被误读。
-    改名失败时原地清掉临时文件，不留孤儿。
-    """
-    final = _request_body_path(task_id)
-    temp = _request_body_temp_path(task_id)
-    try:
-        with open(temp, "wb") as f:
-            f.write(raw_body)
-        os.replace(temp, final)
-    except BaseException:
-        try:
-            os.remove(temp)
-        except OSError:
-            pass
-        raise
-
-
-def _load_request_body(task_id: str) -> bytes | None:
-    try:
-        with open(_request_body_path(task_id), "rb") as f:
-            return f.read()
-    except FileNotFoundError:
-        return None
-
-
-def _sweep_stale_request_body_temps() -> int:
-    """删掉上次进程被 kill 时留下的 `<task_id>.req.tmp.*`。
-
-    这些半截文件不会被读到（读的只是 `.req`），也不在清理策略的扩展名白名单里，
-    不主动扫就会永久堆积。启动期扫一次即可。
-
-    判据用**修改时间**而不是进程号：写请求体是毫秒级的动作，
-    比 `STALE_TEMP_SECONDS` 还旧的临时文件必然是残留。
-    不用 `os.kill(pid, 0)` 探活：Windows 上它对任意信号值都调 TerminateProcess，
-    pid 复用时会把无关进程杀掉。
-    """
-    if not os.path.isdir(AUDIO_DIR):
-        return 0
-    deadline = time.time() - STALE_TEMP_SECONDS
-    removed = 0
-    with os.scandir(AUDIO_DIR) as entries:
-        for entry in entries:
-            if REQUEST_BODY_TEMP_SUFFIX not in entry.name:
-                continue
-            try:
-                if not entry.is_file() or entry.stat().st_mtime > deadline:
-                    continue
-                os.remove(entry.path)
-                removed += 1
-            except OSError:
-                continue
-    return removed
-
-
-def init_db() -> None:
-    """建表，并裁决上一次进程遗留的 pending / processing 任务。
-
-    重启不再无条件把在跑任务判死（旧做法会引爆调用方的全量重提）。
-    上游可达就把它们恢复为 pending 并重新派发；不可达才标 failed。
-    """
-    swept = _sweep_stale_request_body_temps()
-    if swept:
-        log_event("sweep_request_body_temps", count=swept, reason="上次进程被 kill 留下的半截文件")
-
-    with _db() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS tasks (
-                task_id TEXT PRIMARY KEY,
-                status TEXT,
-                result TEXT
-            )
-        """)
-        outcome = recover_interrupted_tasks(conn, _upstream_reachable())
-
-    if not outcome.resumed_task_ids:
-        if outcome.failed_count:
-            log_event(
-                "restart_fail",
-                count=outcome.failed_count,
-                reason=f"upstream unreachable, result={RESTARTED_RESULT}",
-            )
-        return
-
-    # 没有请求体的任务无法重新派发（旧版本提交的、或落盘被清理的）：
-    # 判 failed 而不是让它永远停在 pending，调用方才能拿到终态。
-    redispatchable: list[str] = []
-    missing: list[str] = []
-    for task_id in outcome.resumed_task_ids:
-        (redispatchable if _load_request_body(task_id) is not None else missing).append(task_id)
-
-    if missing:
-        with _db() as conn:
-            conn.executemany(
-                "UPDATE tasks SET status='failed', result=? WHERE task_id=?",
-                [(f"{RESTARTED_RESULT} (request body missing)", task_id) for task_id in missing],
-            )
-        log_event("restart_fail", count=len(missing), reason="request body missing")
-
-    if redispatchable:
-        log_event(
-            "restart_resume",
-            count=len(redispatchable),
-            reason="upstream reachable, re-dispatch interrupted tasks",
-            task_ids=redispatchable,
-        )
-        for task_id in redispatchable:
-            _REDISPATCH_QUEUE.append(task_id)
-
-
-init_db()
-
 app = FastAPI(title="TTS 异步代理服务", lifespan=lifespan)
 app.mount("/download", StaticFiles(directory=AUDIO_DIR), name="audio")
+
 
 
 @app.get("/v1/audio/async/status/{task_id}")
@@ -618,21 +415,11 @@ def check_tts_status(task_id: str):
     """
     提供给客户端轮询查询状态的接口
     """
-    with _db() as conn:
-        cursor = conn.execute("SELECT status, result FROM tasks WHERE task_id=?", (task_id,))
-        row = cursor.fetchone()
-    
-    # 恢复你原本的纯粹逻辑
-    if not row:
-        return {"task_id": task_id, "status": "failed", "result": "Task not found"}
-        
-    status, result = row
-    return {"task_id": task_id, "status": status, "result": result}
+    return _query_task(task_id)
 
 
 @app.post("/v1/audio/async/status/batch")
 def batch_check_status(body: dict):
-    # 同步 def：FastAPI 自动放入线程池执行，sqlite 查询不再阻塞事件循环
     task_ids = body.get("task_ids", [])
     log_event("batch_status_lookup", count=len(task_ids), task_ids=task_ids)
 
@@ -641,22 +428,7 @@ def batch_check_status(body: dict):
     if len(task_ids) == 0:
         return {"results": []}
 
-    placeholders = ",".join("?" * len(task_ids))
-    query = f"SELECT task_id, status, result FROM tasks WHERE task_id IN ({placeholders})"
-
-    with _db() as conn:
-        rows = conn.execute(query, task_ids).fetchall()
-
-    by_id = {row[0]: row for row in rows}
-    results = []
-    for tid in task_ids:
-        row = by_id.get(tid)
-        if row is None:
-            results.append({"task_id": tid, "status": "failed", "result": "Task not found"})
-        else:
-            _, status, result = row
-            results.append({"task_id": tid, "status": status, "result": result})
-    return {"results": results}
+    return {"results": _query_tasks(task_ids)}
 
 
 def _validate_tts_audio_quality(wav_path: str, text: str) -> dict:
@@ -702,24 +474,67 @@ def _encode_opus(raw_wav_path: str, opus_path: str) -> None:
         raise RuntimeError("opus 产物未生成")
 
 
-async def hard_tts_work(task_id: str, raw_body: bytes) -> None:
-    """转发任务的异步入口。
+async def hard_tts_work(task_id: str, raw_body: bytes) -> str:
+    """转发任务的异步入口，即应用层执行器注入的任务体。
 
     任务体是阻塞调用（requests + ffmpeg），这里交给专用执行器等它跑完。
     这样事件循环不被占住，同时不再有任何 64 这类人工并发上限。
+
+    结果由执行体自己写进任务表（产物路径），这里只把同一份结果交给执行器做终态处理；
+    执行体抛出的异常照常向上抛，由执行器把原因写进 error。
     """
     loop = asyncio.get_running_loop()
-    await loop.run_in_executor(
+    result = await loop.run_in_executor(
         _TASK_EXECUTOR, _hard_tts_work_blocking, task_id, raw_body
     )
+    return result or ""
 
 
-def _hard_tts_work_blocking(task_id: str, raw_body: bytes):
+def _log_task_failure(task_id: str, error: BaseException) -> None:
+    """执行体抛错时的日志。原因已由执行器写进任务表的 error，这里补定位信息。"""
+    log_event("task_failed", task_id=task_id, status="failed", error=str(error))
+    log_event("task_failed_trace", task_id=task_id, trace=executor.describe_error(error)[-4000:])
+
+
+_TASKS_EXECUTOR = executor.Executor(_TASKS, hard_tts_work, on_failure=_log_task_failure)
+"""应用层执行器。任务体是 hard_tts_work，阻塞部分跑在 _TASK_EXECUTOR 上。
+
+执行器负责状态机与终态；它不认识的只有「执行什么」这一处，由构造参数注入。
+"""
+
+def _artifact_path(path: Path) -> Path:
+    """下载请求里的产物路径 → 盘上路径。只认 `AUDIO_DIR` 下的文件。
+
+    `ws_operations` 已把 URL 路径里的百分号编码解开。这里取最后一段，剥掉路径穿越，
+    再拼回 `AUDIO_DIR`，避免经 WS 读到目录外的东西。
+    """
+    name = _sanitize_task_id(path.name)
+    if not name:
+        raise ValueError("path is required and must be non-empty")
+    return Path(AUDIO_DIR, name)
+
+
+def _ws_download_chunks(path: Path):
+    return ws_operations.read_file_chunks(_artifact_path(path))
+
+
+WS_OPERATIONS = ws_operations.build_operations(_TASKS_EXECUTOR, _ws_download_chunks)
+"""WS 操作集。与 HTTP 端点共用同一个应用层执行器，不另写业务。"""
+
+WS_ENDPOINT = ws_endpoint.WsEndpoint(WS_OPERATIONS)
+"""WS 入口。挂在同一个应用上，跟随 HTTP 的 host 与 port。"""
+
+app.router.add_websocket_route(ws_endpoint.PATH, WS_ENDPOINT.handle)
+
+
+def _hard_tts_work_blocking(task_id: str, raw_body: bytes) -> str | None:
     """执行一个 TTS 任务：生成 → 质检（带重试）→ 编码 opus → 回写状态。
 
-    同一 task_id 同时只允许一个执行体：提交接口与重启重派是两条独立进入路径，
-    都在写 `<id>.wav/.opus`。执行中又被提交时，把最新请求体记为待重跑，
+    同一 task_id 同时只允许一个执行体：提交接口把任务重置为待执行后立即派发，
+    先后两个执行体都在写 `<id>.wav/.opus`。执行中又被提交时，把最新请求体记为待重跑，
     由当前执行体跑完后接着跑，而不是丢弃。
+
+    返回值是本轮终态结果（产物路径）。已在跑被拒时返回 None。
     """
     if _begin_task(task_id, raw_body) == ALREADY_RUNNING:
         # 已在跑：请求体已记为待重跑，先到者结束后会接着跑这一份。
@@ -729,7 +544,7 @@ def _hard_tts_work_blocking(task_id: str, raw_body: bytes):
             task_id=task_id,
             reason="same task_id is running, queued to rerun after it finishes",
         )
-        return
+        return None
 
     # 正常跑完：_finish_round 原子地「取走待重跑 + 决定续占位」；有重跑就用最新请求体
     # 再跑一轮。异常退出：_release_task 无条件释放，绝不把占位留在集合里。
@@ -737,13 +552,13 @@ def _hard_tts_work_blocking(task_id: str, raw_body: bytes):
     while True:
         rounds += 1
         try:
-            _run_tts_task(task_id, raw_body)
+            result = _run_tts_task(task_id, raw_body)
         except BaseException:
             _release_task(task_id)
             raise
         rerun = _finish_round(task_id)
         if rerun is None:
-            return
+            return result
         if rounds >= MAX_RERUN_ROUNDS:
             # 调用方在持续重复提交同一个 task_id。再跑下去等于替它做无限重试，
             # 会一直占住一个线程和编码信号量。停下并释放，下一次提交重新排队即可。
@@ -754,15 +569,19 @@ def _hard_tts_work_blocking(task_id: str, raw_body: bytes):
                 rounds=rounds,
                 reason="repeated submissions exceeded MAX_RERUN_ROUNDS",
             )
-            return
+            return result
         log_event("task_rerun", task_id=task_id, reason="submitted again while running")
         raw_body = rerun
 
 
-def _run_tts_task(task_id: str, raw_body: bytes) -> None:
+def _run_tts_task(task_id: str, raw_body: bytes) -> str:
+    """跑一轮 TTS：生成 → 质检（带重试）→ 编码 opus，返回产物下载路径。
+
+    任务状态归应用层执行器写：这里成功就返回结果，失败就让异常向上抛，
+    由执行器把原因写进 error。本函数不写 status，避免两处各写一份终态。
+    """
     log_event("task_start", task_id=task_id, status="processing")
-    with _db() as conn:
-        conn.execute("UPDATE tasks SET status='processing' WHERE task_id=?", (task_id,))
+    _TASKS.mark_running(task_id)
 
     try:
         body_json = json.loads(raw_body)
@@ -829,9 +648,6 @@ def _run_tts_task(task_id: str, raw_body: bytes) -> None:
 
         download_path = f"/download/{quote(opus_name)}"
 
-        with _db() as conn:
-            conn.execute("UPDATE tasks SET status='success', result=? WHERE task_id=?", (download_path, task_id))
-
         log_event(
             "task_done",
             task_id=task_id,
@@ -840,19 +656,20 @@ def _run_tts_task(task_id: str, raw_body: bytes) -> None:
             src_bytes=len(audio_content),
             opus_bytes=int(os.path.getsize(opus_path)),
         )
+        return download_path
 
     except Exception as e:
-        with _db() as conn:
-            conn.execute("UPDATE tasks SET status='failed', result=? WHERE task_id=?", (str(e), task_id))
         log_event("task_failed", task_id=task_id, status="failed", error=str(e))
+        raise
+
 
 @app.post("/v1/audio/async/speech")
-async def proxy_start_tts(request: Request, background_tasks: BackgroundTasks, task_id: str):
+async def proxy_start_tts(request: Request, task_id: str):
     try:
         raw_body = await request.body()
     except ClientDisconnect:
         # 客户端在请求体读完前断开（如上游 submit timeout 自动重试），
-        # 任务未入 DB，重试会以同 task_id 重新提交；明确记日志而非 500 崩栈
+        # 任务未登记，重试会以同 task_id 重新提交；明确记日志而非 500 崩栈
         log_event(
             "submit_aborted",
             task_id=task_id,
@@ -863,19 +680,22 @@ async def proxy_start_tts(request: Request, background_tasks: BackgroundTasks, t
     if not final_task_id:
         raise HTTPException(status_code=400, detail="task_id is required and must be non-empty")
 
-    # 原始请求体先落盘再入库：重启恢复要按它重新派发。落盘失败即拒绝提交，
-    # 否则会出现「库里 pending、盘上无请求体」的不可恢复任务。
-    _persist_request_body(final_task_id, raw_body)
-    with _db() as conn:
-        # INSERT OR REPLACE：同 task_id 的重试/重复运行重置为 pending 并重新派发后台任务
-        conn.execute("INSERT OR REPLACE INTO tasks (task_id, status, result) VALUES (?, 'pending', NULL)", (final_task_id,))
-
-    background_tasks.add_task(hard_tts_work, final_task_id, raw_body)
+    # 同 task_id 的重试/重复运行重置为 pending 并重新派发。任务状态只在内存。
+    record = await _TASKS_EXECUTOR.submit(final_task_id, raw_body)
     log_event("task_submitted", task_id=final_task_id, status="pending", body_bytes=len(raw_body))
-    return {"task_id": final_task_id, "status": "pending"}
+    return {"task_id": record.task_id, "status": record.status}
 
 
 if __name__ == "__main__":
     import uvicorn
     # 传 app 对象而非 "main:app"：避免本模块被二次导入，重复跑一遍启动检查
-    uvicorn.run(app, host=SERVER_ENV.host, port=SERVER_ENV.port, proxy_headers=True)
+    # ws_max_size=None：帧大小不设上限，与网络层「体是任意字节」的约定一致。
+    # ws_ping_interval=None：服务端不主动心跳，心跳由客户端发起。
+    uvicorn.run(
+        app,
+        host=SERVER_ENV.host,
+        port=SERVER_ENV.port,
+        proxy_headers=True,
+        ws_max_size=None,
+        ws_ping_interval=None,
+    )

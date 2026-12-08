@@ -1,7 +1,7 @@
 # 本项目的运行期产物。
 # 规则只覆盖本项目，不涉及任何其他目录。
 
-# TTS 音频产物与任务库
+# TTS 音频产物
 static_audio/
 testAsyncAudios/
 *.opus

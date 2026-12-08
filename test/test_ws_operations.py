@@ -1,0 +1,196 @@
+"""本服务 WS 操作集：submit / query / queryBatch / download / ping。
+
+怕的是：WS 入口另写一套业务，与 HTTP 端点对状态与结果的理解漂移；
+下载分块弄坏产物；操作集缺项，客户端对着空表发请求。
+
+操作集由 `main` 装配后交给网络层。本文件只观察注册表里的处理函数，
+因此不导入 `main`（`main` 的导入期副作用会污染同进程其他用例）。
+"""
+
+import asyncio
+import json
+import threading
+
+import pytest
+
+import executor
+import task_store
+import ws_endpoint
+import ws_operations
+
+TEST_TIMEOUT_SECONDS = 30.0
+
+
+def _run(coroutine):
+    return asyncio.run(coroutine)
+
+
+def _call(operations: dict, op: str, meta: dict | None = None, body: bytes | None = None) -> dict:
+    """调一次操作处理函数，返回它交给网络层的响应。"""
+    return _run(operations[op]("req-1", meta or {}, body))
+
+
+def _executor(run=None):
+    return executor.Executor(task_store.TaskStore(), run or _never_runs)
+
+
+async def _never_runs(task_id, payload):
+    raise AssertionError("本用例不应真的执行任务体")
+
+
+def _operations(read_chunks=ws_operations.read_file_chunks) -> dict:
+    """默认用真实的按块读文件，块的划分因此由被测代码决定。"""
+    return ws_operations.build_operations(_executor(), read_chunks)
+
+
+def test_operation_set_is_exactly_the_five_operations():
+    """操作集就是这五项，多一项少一项都要能被发现。"""
+    assert sorted(_operations()) == sorted(["submit", "query", "queryBatch", "download", "ping"])
+
+
+def test_ping_answers_pong():
+    """心跳由客户端发起，服务端只回 pong，不主动发。"""
+    assert _call(_operations(), "ping") == {"text": {"op": "pong"}}
+
+
+def test_submit_returns_task_number_before_the_task_runs():
+    """提交立刻返回待执行。任务体阻塞着，提交也已经返回。"""
+    gate = threading.Event()
+    store = task_store.TaskStore()
+
+    async def blocked(task_id, payload):
+        await asyncio.to_thread(gate.wait, TEST_TIMEOUT_SECONDS)
+        return "unused"
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        executor_instance = executor.Executor(store, blocked, on_failure=lambda task_id, error: loop.stop())
+        operations = ws_operations.build_operations(executor_instance, lambda path: [])
+        record = await operations["submit"]("req-1", {"task_id": "t-1"}, b'{"input": "hi"}')
+        # 任务体此刻还卡在 gate 上，提交已经返回：这就证明了「不等执行」。
+        record_before_release = store.query("t-1")
+        while store.query("t-1").status != task_store.RUNNING:
+            await asyncio.sleep(0.005)
+        record_before_release = store.query("t-1")
+        gate.set()
+        await executor_instance.drain()
+        return record["text"], record_before_release
+
+    record, record_before_release = _run(scenario())
+
+    assert record == {"task_id": "t-1", "status": "pending"}
+    assert record_before_release.status == task_store.RUNNING
+
+
+def test_submit_without_task_number_is_rejected():
+    """任务号是必填项。缺了就报错，不凭空造任务。"""
+    with pytest.raises(ValueError):
+        _run(_operations()["submit"]("req-1", {}, b"{}"))
+
+
+def test_submit_hands_the_json_body_to_the_application_layer_unchanged():
+    """TTS 的 JSON 提交体原样交给任务体；WS 入口不解读也不改写它。"""
+    store = task_store.TaskStore()
+    received = []
+
+    async def recording(task_id, payload):
+        received.append(payload)
+        return "ok"
+
+    async def scenario():
+        operations = ws_operations.build_operations(executor.Executor(store, recording), lambda path: [])
+        await operations["submit"](
+            "req-1",
+            {"task_id": "t-1", "headers": {"Content-Type": "application/json"}},
+            b'{"input": "hi"}',
+        )
+        while store.query("t-1").status != task_store.SUCCESS:
+            await asyncio.sleep(0.005)
+
+    _run(scenario())
+
+    assert received == [b'{"input": "hi"}']
+
+
+def test_submit_rejects_a_multipart_body_because_this_service_accepts_json_only():
+    """本服务没有 multipart 构造器：收到 multipart 体即报错，不猜它的含义。"""
+    with pytest.raises(ValueError):
+        _run(_operations()["submit"](
+            "req-1",
+            {"task_id": "t-1", "headers": {"Content-Type": "multipart/form-data; boundary=x"}},
+            b"raw",
+        ))
+
+
+def test_query_reads_the_task_table_of_the_application_layer():
+    """查询读的是应用层任务表：WS 入口不自建状态。"""
+    store = task_store.TaskStore()
+    store.submit("t-1", b"")
+    store.finish("t-1", "/download/t-1.opus")
+    operations = ws_operations.build_operations(executor.Executor(store, _never_runs), lambda path: [])
+
+    answer = _call(operations, "query", {"task_id": "t-1"})["text"]
+
+    assert answer == {
+        "task_id": "t-1",
+        "status": "success",
+        "result": "/download/t-1.opus",
+        "error": None,
+        "error_code": None,
+    }
+
+
+def test_unknown_task_queries_as_failed_with_reason():
+    """没接过的任务号按失败回报，原因写在 result 上。"""
+    answer = _call(_operations(), "query", {"task_id": "never-seen"})["text"]
+
+    assert (answer["status"], answer["result"]) == ("failed", task_store.TASK_NOT_FOUND_RESULT)
+
+
+def test_query_batch_reads_task_ids_from_the_body_in_requested_order():
+    """批量查询从请求体读任务号，按请求顺序返回，未知任务逐条标失败。
+
+    帧头里的同名键不参与判定：任务号是业务字段，只认体。
+    """
+    store = task_store.TaskStore()
+    store.submit("t-1", b"")
+    store.submit("t-2", b"")
+    operations = ws_operations.build_operations(executor.Executor(store, _never_runs), lambda path: [])
+
+    body = json.dumps({"task_ids": ["t-2", "t-gone", "t-1"]}).encode()
+    answer = _call(operations, "queryBatch", {"task_ids": ["t-1"]}, body)["text"]
+
+    assert [record["task_id"] for record in answer["results"]] == ["t-2", "t-gone", "t-1"]
+    assert answer["results"][1]["status"] == task_store.FAILED
+
+
+def test_download_pushes_the_artifact_in_fixed_size_chunks(tmp_path):
+    """下载：块大小固定，拼起来与文件一致。"""
+    payload = bytes(range(256)) * ((ws_endpoint.CHUNK_SIZE // 256) * 2) + b"tail"
+    artifact = tmp_path / "a.opus"
+    artifact.write_bytes(payload)
+
+    chunks = list(_call(_operations(), "download", {"path": str(artifact)})["chunks"])
+
+    assert [len(chunk) for chunk in chunks] == [ws_endpoint.CHUNK_SIZE, ws_endpoint.CHUNK_SIZE, 4]
+    assert b"".join(chunks) == payload
+
+
+def test_download_reads_the_file_lazily():
+    """分块是边读边发，不把整个产物先读进内存。"""
+    reads = []
+    operations = ws_operations.build_operations(_executor(), lambda path: reads.append(path) or [])
+
+    _call(operations, "download", {"path": "/artifacts/a.opus"})
+
+    assert [str(path) for path in reads] == ["/artifacts/a.opus"]
+
+
+def test_download_decodes_the_percent_encoded_path():
+    """URL 路径里的百分号编码在交给读取函数前解开，中文产物名能对上盘上文件。"""
+    reads = []
+    operations = ws_operations.build_operations(_executor(), lambda path: reads.append(path) or [])
+
+    _call(operations, "download", {"path": "/download/%E4%B8%AD%E6%96%87.opus"})
+
+    assert [str(path) for path in reads] == ["/download/中文.opus"]

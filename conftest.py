@@ -26,9 +26,9 @@ _MAIN_TMP: tempfile.TemporaryDirectory | None = None
 def _shared_main_tmp() -> str:
     """整个测试会话共用一套目录。
 
-    main 是模块级单例：AUDIO_DIR / DB_FILE 在 import 期就定死了，
+    main 是模块级单例：AUDIO_DIR 在 import 期就定死了，
     换成每个用例一个新目录会让第二次 import 之后仍指向已删的旧路径。
-    用例之间的隔离靠「每个用例清空 tasks 表 + 清空重派队列」。
+    用例之间的隔离靠「每个用例清空任务字典」。
     """
     global _MAIN_TMP
     if _MAIN_TMP is None:
@@ -45,7 +45,6 @@ def isolated_main(monkeypatch):
     """
     root = _shared_main_tmp()
     monkeypatch.setenv("AUDIO_DIR", os.path.join(root, "audio"))
-    monkeypatch.setenv("DB_FILE", os.path.join(root, "tasks.db"))
     monkeypatch.setenv("SGLANG_URL", "http://127.0.0.1:1/v1/audio/speech")
     for name in ("HOST", "PORT", "DISK_USAGE_START", "DISK_USAGE_LIMIT", "DISK_USAGE_CRITICAL",
                  "RETENTION_FLOOR_SECONDS", "RETENTION_MAX_SECONDS"):
@@ -68,15 +67,12 @@ def isolated_main(monkeypatch):
 
     yield main
 
-    main._REDISPATCH_QUEUE.clear()
     _wipe_tasks(main)
     _wipe_audio(main)
 
 
 def _wipe_tasks(main):
-    with main._db() as conn:
-        conn.execute("DELETE FROM tasks")
-        conn.commit()
+    main._TASKS.clear()
 
 
 def _wipe_audio(main):

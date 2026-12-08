@@ -1,8 +1,8 @@
 """同一 task_id 的执行互斥与重跑。
 
-怕的是：提交接口（BackgroundTasks）与重启重派是两条独立进入路径，
-同时跑同一个 task_id 会并发写 `<id>.wav/.opus`，产物互相覆盖。
-而单纯「丢弃后到者」又会留下「库里永远 pending」——提交接口已经重置过那行了。
+怕的是：同一 task_id 被重复提交时两个执行体同时跑，并发写 `<id>.wav/.opus`，
+产物互相覆盖。而单纯「丢弃后到者」又会留下「任务字典里永远是 pending」——
+提交接口已经把它重置为 pending 了。
 """
 
 import os
@@ -11,9 +11,8 @@ import time
 
 
 def _status(main, task_id):
-    with main._db() as conn:
-        row = conn.execute("SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()
-    return row[0] if row else None
+    record = main._query_task(task_id)
+    return None if record is None else record["status"]
 
 
 def test_same_task_never_runs_twice_concurrently(isolated_main, monkeypatch):

@@ -30,7 +30,6 @@ DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 6006
 DEFAULT_SGLANG_URL = "http://localhost:8000/v1/audio/speech"
 DEFAULT_AUDIO_DIR = "static_audio"
-DEFAULT_DB_FILE = "tts_tasks.db"
 
 # 磁盘用量驱动的保留策略。取值含义见 retention.py 的模块说明。
 DEFAULT_DISK_USAGE_START = 0.80
@@ -68,7 +67,6 @@ class ServerEnv:
     port: int
     sglang_url: str
     audio_dir: str
-    db_file: str
     retention: RetentionPolicy
     max_concurrent_tasks: int
 
@@ -77,7 +75,6 @@ class ServerEnv:
             f"监听={self.host}:{self.port}",
             f"SGLANG_URL={self.sglang_url}",
             f"AUDIO_DIR={self.audio_dir}",
-            f"DB_FILE={self.db_file}",
             f"MAX_CONCURRENT_TASKS={self.max_concurrent_tasks}",
             self.retention.describe(),
             f"Python={'.'.join(map(str, sys.version_info[:3]))}",
@@ -159,33 +156,13 @@ def _check_writable_dir(directory: str, name: str, problems: list[str]) -> None:
         problems.append(f"{name}={directory} 无法创建：{e}")
         return
     if not os.access(path, os.W_OK):
-        problems.append(f"{name}={directory} 不可写（音频产物与任务库都要落在这里）")
+        problems.append(f"{name}={directory} 不可写（音频产物要落在这里）")
 
 
 def _check_sglang_url(value: str, problems: list[str]) -> None:
     parsed = urlparse(value)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         problems.append(f"SGLANG_URL={value!r} 不是完整的 http(s) 地址")
-
-
-def _check_db_file(db_file: str, problems: list[str]) -> None:
-    """DB_FILE 必须能落成 SQLite 文件。
-
-    父目录可创建且可写之外，还要挡「路径已被同名目录占据」——SQLite 到首个任务
-    才会在那里失败，而任务失败的信息与「DB_FILE 配错了」毫无关联。
-    """
-    path = Path(db_file).expanduser()
-    parent = path.parent if str(path.parent) else Path(".")
-    try:
-        parent.mkdir(parents=True, exist_ok=True)
-    except OSError as e:
-        problems.append(f"DB_FILE={db_file} 所在目录无法创建：{e}")
-        return
-    if not os.access(parent, os.W_OK):
-        problems.append(f"DB_FILE={db_file} 不可写（任务状态要落在这里）")
-        return
-    if path.is_dir():
-        problems.append(f"DB_FILE={db_file} 指向的是一个已存在的目录，不是 SQLite 文件")
 
 
 def _check_ffmpeg(problems: list[str]) -> None:
@@ -270,14 +247,12 @@ def load_server_env() -> ServerEnv:
     port = _check_port(_read("PORT", str(DEFAULT_PORT)), problems)
     sglang_url = _read("SGLANG_URL", DEFAULT_SGLANG_URL)
     audio_dir = _read("AUDIO_DIR", DEFAULT_AUDIO_DIR)
-    db_file = _read("DB_FILE", DEFAULT_DB_FILE)
 
     if not host:
         problems.append(f"HOST 为空，请检查 {ENV_FILE_HINT}")
     _check_python(problems)
     _check_sglang_url(sglang_url, problems)
     _check_writable_dir(audio_dir, "AUDIO_DIR", problems)
-    _check_db_file(db_file, problems)
     _check_ffmpeg(problems)
 
     # 解析失败的那一项退回默认值继续校验：否则一个值写错会把其余值的语义检查全吞掉，
@@ -321,7 +296,6 @@ def load_server_env() -> ServerEnv:
         port=port,
         sglang_url=sglang_url,
         audio_dir=audio_dir,
-        db_file=db_file,
         retention=retention,
         max_concurrent_tasks=(
             DEFAULT_MAX_CONCURRENT_TASKS
