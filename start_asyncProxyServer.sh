@@ -10,6 +10,8 @@ cd "$(dirname "$0")"
 # uv 依赖统一落系统缓存。制作镜像时缓存随系统盘保存, 克隆机直接命中。
 # 不显式设则依赖 $HOME, root 下与这里等价。
 export UV_CACHE_DIR="${UV_CACHE_DIR:-$HOME/.cache/uv}"
+# 缓存与 venv 分处系统盘与数据盘, 硬链接跨不过去, 明确用复制模式。
+export UV_LINK_MODE=copy
 
 # 装依赖。生产只跑这一个脚本，所以它必须能把环境装成 pyproject.toml 声明的样子。
 #
