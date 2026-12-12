@@ -7,6 +7,10 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
+# uv 依赖统一落系统缓存。制作镜像时缓存随系统盘保存, 克隆机直接命中。
+# 不显式设则依赖 $HOME, root 下与这里等价。
+export UV_CACHE_DIR="${UV_CACHE_DIR:-$HOME/.cache/uv}"
+
 # 装依赖。生产只跑这一个脚本，所以它必须能把环境装成 pyproject.toml 声明的样子。
 #
 # 用不带 --locked / --frozen 的 uv sync：锁与 pyproject.toml 不一致时，
@@ -17,12 +21,15 @@ cd "$(dirname "$0")"
 #
 # 不用 --frozen：它不改锁，但按旧锁装，最终装出与 pyproject.toml 不符的版本，
 # 且退出码为 0，错得毫无声息。
-uv sync --index-url https://pypi.tuna.tsinghua.edu.cn/simple
+# 镜像用华为云。换镜像会让缓存键对不上, 全量重下; 统一一处改。
+uv sync --index-url https://repo.huaweicloud.com/repository/pypi/simple
 
 # 依赖：pm2 与 pm2-logrotate。node 若由 apt 安装、无写权限，需先手动
 # sudo npm install -g pm2。
-command -v pm2 >/dev/null || npm install -g pm2
-pm2 describe pm2-logrotate >/dev/null 2>&1 || pm2 install pm2-logrotate
+# npm 走华为云镜像, 不用官方源。
+NPM_REGISTRY=https://repo.huaweicloud.com/repository/npm/
+command -v pm2 >/dev/null || npm install -g pm2 --registry="$NPM_REGISTRY"
+pm2 describe pm2-logrotate >/dev/null 2>&1 || npm_config_registry="$NPM_REGISTRY" pm2 install pm2-logrotate
 
 pm2 delete asyncProxyServer >/dev/null 2>&1 || true
 pm2 start main.py --interpreter "$PWD/.venv/bin/python" --name asyncProxyServer --cwd "$PWD"

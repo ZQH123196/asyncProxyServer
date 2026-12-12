@@ -6,7 +6,6 @@
 CONCURRENCY=100
 PROXY_URL="http://localhost:6006" # FastAPI 代理服务地址
 OUTPUT_DIR="testAsyncAudios"      # 异步测试音频输出文件夹
-source /etc/network_turbo
 # 自动创建目标文件夹
 mkdir -p "$OUTPUT_DIR"
 
