@@ -16,7 +16,7 @@ from tts_backends import (
     TtsBackendError,
     ZonosBackend,
     build_ming_submission,
-    build_zonos_payload,
+    build_zonos_submission,
     parse_reference_data_url,
     to_ming_language,
     to_zonos_language,
@@ -107,6 +107,19 @@ def _make_ming(http, clock, *, timeout_seconds=60, poll_interval=0.5):
     )
 
 
+def _make_zonos(http, clock, *, timeout_seconds=60, poll_interval=0.5):
+    return ZonosBackend(
+        url="http://127.0.0.1:8101",
+        timeout_seconds=timeout_seconds,
+        concurrency=1,
+        max_attempts=1,
+        poll_interval_seconds=poll_interval,
+        http=http,
+        sleep=clock.sleep,
+        monotonic=clock.monotonic,
+    )
+
+
 def test_backend_set_routes_only_the_two_local_models_to_local_backends():
     sglang, zonos, ming = object(), object(), object()
     backends = BackendSet(sglang=sglang, zonos3=zonos, ming=ming)
@@ -121,15 +134,24 @@ def test_backend_set_routes_only_the_two_local_models_to_local_backends():
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
-        ("zh-Hans", "cmn"),
-        ("zh-CN", "cmn"),
-        ("Chinese", "cmn"),
-        ("cmn", "cmn"),
-        ("en-US", "en_us"),
+        ("zh-Hans", "zh-Hans"),
+        ("zh-CN", "zh-Hans"),
+        ("zh", "zh-Hans"),
+        ("Chinese", "zh-Hans"),
+        ("Mandarin", "zh-Hans"),
+        ("cmn", "zh-Hans"),
     ],
 )
 def test_zonos_language_mapping(raw, expected):
     assert to_zonos_language(raw) == expected
+
+
+def test_zonos_rejects_unsupported_language_before_submit():
+    with pytest.raises(TtsBackendError) as ctx:
+        to_zonos_language("en-US")
+
+    assert ctx.value.error_code == "tts_invalid_request"
+    assert "ZONOS3-Mini" in str(ctx.value)
 
 
 @pytest.mark.parametrize(
@@ -184,83 +206,209 @@ def test_invalid_reference_data_url_is_rejected(uri):
     assert ctx.value.error_code == "tts_invalid_reference"
 
 
-def test_build_zonos_payload_contains_text_language_and_corrected_reference():
-    payload = build_zonos_payload({
+def test_build_zonos_submission_uses_win_ai_model_and_reference_audio():
+    submission = build_zonos_submission({
         "input": "你好，世界。",
-        "language": "zh-Hans",
-        "references": [{"audio_path": _data_url(OPUS_BYTES, "audio/wav"), "text": ""}],
+        "language": "cmn",
+        "references": [{"audio_path": _data_url(OPUS_BYTES, "audio/wav"), "text": "参考文本"}],
         "max_new_tokens": 10000,
     })
 
-    assert payload["text"] == "你好，世界。"
-    assert payload["language"] == "cmn"
-    assert payload["stream"] is False
-    assert payload["format"] == "wav"
-    assert payload["speaker_audio_base64"].startswith("data:audio/opus;base64,")
-    assert payload["speaker_audio_name"] == "reference.opus"
-    assert payload["speaker_mode"] == "embedding"
-    assert "max_new_tokens" not in payload
+    assert json.loads(submission.request_json) == {
+        "type": "tts",
+        "options": {
+            "model": "zonos3-mini",
+            "text": "你好，世界。",
+            "language": "zh-Hans",
+        },
+    }
+    # ZONOS3-Mini 不接受 reference_texts；即便请求里带参考文本也不发送。
+    assert "reference_texts" not in submission.payload["options"]
+    assert submission.filename == "reference.opus"
+    assert submission.mime_type == "audio/opus"
+    assert submission.audio_bytes == OPUS_BYTES
 
 
-def test_build_zonos_payload_without_reference_still_uses_embedding_mode():
-    payload = build_zonos_payload({"input": "你好。", "language": "zh-Hans"})
+def test_build_zonos_submission_without_reference_has_no_file():
+    submission = build_zonos_submission({"input": "你好。", "language": "zh-Hans"})
 
-    assert payload["speaker_mode"] == "embedding"
-    assert "speaker_audio_base64" not in payload
+    assert json.loads(submission.request_json) == {
+        "type": "tts",
+        "options": {
+            "model": "zonos3-mini",
+            "text": "你好。",
+            "language": "zh-Hans",
+        },
+    }
+    assert submission.filename is None
+    assert submission.audio_bytes is None
 
 
-def test_zonos_generate_posts_generate_request_and_returns_wav():
-    http = FakeHttp(post_responses=[FakeResponse(200, content=WAV_BYTES, headers={"Content-Type": "audio/wav"})])
-    backend = ZonosBackend(
-        url="http://127.0.0.1:1920/",
-        timeout_seconds=90,
-        concurrency=1,
-        max_attempts=1,
-        http=http,
+def test_zonos_generate_submits_multipart_polls_and_downloads_wav():
+    clock = FakeClock()
+    job_id = "01ZONOS"
+    http = FakeHttp(
+        post_responses=[FakeResponse(202, json_data={"job_id": job_id, "status": "queued"})],
+        get_responses=[
+            FakeResponse(200, json_data={"job_id": job_id, "status": "queued"}),
+            FakeResponse(200, json_data={"job_id": job_id, "status": "running"}),
+            FakeResponse(
+                200,
+                json_data={
+                    "job_id": job_id,
+                    "status": "succeeded",
+                    "links": {"artifacts": {"audio.wav": f"/v1/jobs/{job_id}/artifacts/audio.wav"}},
+                },
+            ),
+            FakeResponse(200, content=WAV_BYTES),
+        ],
     )
+    backend = _make_zonos(http, clock)
 
     audio = backend.generate(
-        {"input": "第一章。", "language": "cmn", "references": [{"audio_path": _data_url(WAV_BYTES), "text": ""}]},
+        {
+            "input": "第一章。",
+            "language": "cmn",
+            "references": [{"audio_path": _data_url(OPUS_BYTES, "audio/wav"), "text": ""}],
+        },
         b"{}",
     )
 
     assert audio == WAV_BYTES
-    method, url, kwargs = http.calls[0]
-    assert (method, url) == ("POST", "http://127.0.0.1:1920/v2/generate")
-    assert kwargs["timeout"] == 90
-    assert kwargs["json"]["text"] == "第一章。"
-    assert kwargs["json"]["language"] == "cmn"
-    assert kwargs["json"]["speaker_audio_base64"].startswith("data:audio/wav;base64,")
+    assert [call[0] for call in http.calls] == ["POST", "GET", "GET", "GET", "GET"]
+    _, submit_url, submit_kwargs = http.calls[0]
+    assert submit_url == "http://127.0.0.1:8101/v1/jobs"
+    assert submit_kwargs["data"]["request"] == json.dumps(
+        {
+            "type": "tts",
+            "options": {"model": "zonos3-mini", "text": "第一章。", "language": "zh-Hans"},
+        },
+        ensure_ascii=False,
+    )
+    filename, file_bytes, mime = submit_kwargs["files"]["reference_audio"]
+    assert (filename, file_bytes, mime) == ("reference.opus", OPUS_BYTES, "audio/opus")
+    assert [call[1] for call in http.calls[1:]] == [
+        f"http://127.0.0.1:8101/v1/jobs/{job_id}",
+        f"http://127.0.0.1:8101/v1/jobs/{job_id}",
+        f"http://127.0.0.1:8101/v1/jobs/{job_id}",
+        f"http://127.0.0.1:8101/v1/jobs/{job_id}/artifacts/audio.wav",
+    ]
+    assert clock.sleeps == [0.5, 0.5]
 
 
-def test_zonos_http_error_maps_to_upstream_http_error():
-    http = FakeHttp(post_responses=[FakeResponse(500, text='{"detail": "boom"}')])
-    backend = ZonosBackend(url="http://127.0.0.1:1920", timeout_seconds=30, concurrency=1, max_attempts=1, http=http)
+def test_zonos_generate_falls_back_to_default_artifact_url():
+    clock = FakeClock()
+    job_id = "01ZONOSFALLBACK"
+    http = FakeHttp(
+        post_responses=[FakeResponse(202, json_data={"job_id": job_id, "status": "queued"})],
+        get_responses=[
+            FakeResponse(200, json_data={"job_id": job_id, "status": "succeeded", "links": {"artifacts": {}}}),
+            FakeResponse(200, content=WAV_BYTES),
+        ],
+    )
+    backend = _make_zonos(http, clock)
+
+    audio = backend.generate({"input": "你好。", "language": "zh-Hans"}, b"{}")
+
+    assert audio == WAV_BYTES
+    assert http.calls[0][2]["json"] == {
+        "type": "tts",
+        "options": {"model": "zonos3-mini", "text": "你好。", "language": "zh-Hans"},
+    }
+    assert http.calls[-1][1] == f"http://127.0.0.1:8101/v1/jobs/{job_id}/artifacts/audio.wav"
+
+
+def test_zonos_job_failure_maps_error_details():
+    clock = FakeClock()
+    job_id = "01ZONOSFAIL"
+    http = FakeHttp(
+        post_responses=[FakeResponse(202, json_data={"job_id": job_id, "status": "queued"})],
+        get_responses=[
+            FakeResponse(
+                200,
+                json_data={
+                    "job_id": job_id,
+                    "status": "failed",
+                    "error": {"code": "UNSUPPORTED_MODEL", "message": "not available", "stage": "tts"},
+                },
+            ),
+        ],
+    )
+    backend = _make_zonos(http, clock)
 
     with pytest.raises(TtsBackendError) as ctx:
-        backend.generate({"input": "你好", "language": "cmn"}, b"{}")
+        backend.generate({"input": "你好。", "language": "zh-Hans"}, b"{}")
+
+    message = str(ctx.value)
+    assert ctx.value.error_code == "tts_upstream_job_failed"
+    assert "ZONOS3" in message
+    assert job_id in message
+    assert "UNSUPPORTED_MODEL" in message
+    assert "not available" in message
+
+
+def test_zonos_poll_timeout_uses_fake_clock_and_never_sleeps_for_real():
+    clock = FakeClock()
+    job_id = "01ZONOSSLOW"
+    http = FakeHttp(
+        post_responses=[FakeResponse(202, json_data={"job_id": job_id, "status": "queued"})],
+        get_responses=[FakeResponse(200, json_data={"job_id": job_id, "status": "running"})],
+    )
+    backend = _make_zonos(http, clock, timeout_seconds=2, poll_interval=1.0)
+
+    with pytest.raises(TtsBackendError) as ctx:
+        backend.generate({"input": "你好。", "language": "zh-Hans"}, b"{}")
+
+    assert ctx.value.error_code == "tts_upstream_timeout"
+    assert job_id in str(ctx.value)
+    assert clock.sleeps == [1.0, 1.0]
+
+
+def test_zonos_submit_http_error_maps_status_and_body():
+    clock = FakeClock()
+    http = FakeHttp(
+        post_responses=[
+            FakeResponse(
+                422,
+                text='{"code": "INVALID_INPUT", "message": "unsupported", "stage": "submission", "details": {"reason": "UNKNOWN_LANGUAGE"}}',
+            )
+        ]
+    )
+    backend = _make_zonos(http, clock)
+
+    with pytest.raises(TtsBackendError) as ctx:
+        backend.generate({"input": "你好。", "language": "zh-Hans"}, b"{}")
 
     assert ctx.value.error_code == "tts_upstream_http_error"
-    assert "500" in str(ctx.value)
-    assert "boom" in str(ctx.value)
+    assert "422" in str(ctx.value)
+    assert "INVALID_INPUT" in str(ctx.value)
 
 
-def test_zonos_timeout_maps_to_upstream_timeout():
+def test_zonos_submit_timeout_maps_to_upstream_timeout():
+    clock = FakeClock()
     http = FakeHttp(post_responses=[requests.Timeout("read timed out")])
-    backend = ZonosBackend(url="http://127.0.0.1:1920", timeout_seconds=30, concurrency=1, max_attempts=1, http=http)
+    backend = _make_zonos(http, clock)
 
     with pytest.raises(TtsBackendError) as ctx:
-        backend.generate({"input": "你好", "language": "cmn"}, b"{}")
+        backend.generate({"input": "你好", "language": "zh-Hans"}, b"{}")
 
     assert ctx.value.error_code == "tts_upstream_timeout"
 
 
-def test_zonos_non_wav_response_is_rejected():
-    http = FakeHttp(post_responses=[FakeResponse(200, content=b'{"detail": "wrong"}')])
-    backend = ZonosBackend(url="http://127.0.0.1:1920", timeout_seconds=30, concurrency=1, max_attempts=1, http=http)
+def test_zonos_non_wav_download_is_rejected():
+    clock = FakeClock()
+    job_id = "01ZONOSBADWAV"
+    http = FakeHttp(
+        post_responses=[FakeResponse(202, json_data={"job_id": job_id, "status": "queued"})],
+        get_responses=[
+            FakeResponse(200, json_data={"job_id": job_id, "status": "succeeded"}),
+            FakeResponse(200, content=b'{"detail": "wrong"}'),
+        ],
+    )
+    backend = _make_zonos(http, clock)
 
     with pytest.raises(TtsBackendError) as ctx:
-        backend.generate({"input": "你好", "language": "cmn"}, b"{}")
+        backend.generate({"input": "你好", "language": "zh-Hans"}, b"{}")
 
     assert ctx.value.error_code == "tts_upstream_invalid_response"
 

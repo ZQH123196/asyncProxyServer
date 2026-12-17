@@ -15,10 +15,12 @@
 | 请求 `model` | 后端 | 上游协议 |
 |---|---|---|
 | 未传 `model`，或除下述两个本地模型外的任意值（含 MOSS） | SGLang | 原始请求体原样 `POST SGLANG_URL`（既有 MOSS 路径） |
-| `ZONOS3-Mini` | ZONOS3-Mini（本机 CPU） | `POST {ZONOS3_URL}/v2/generate`（JSON，`stream=False`、`format="wav"`、`language=cmn`、参考音走 `speaker_audio_base64` + `speaker_mode="embedding"`） |
-| `Ming-3.0-tts-0.5B` | Win_AI_Server（Ming） | `POST {MING_URL}/v1/jobs`（multipart，`type=tts`）→ 轮询 `GET /v1/jobs/{id}` → 下载 `audio.wav` |
+| `ZONOS3-Mini` | Win_AI_Server（ZONOS3-Mini） | `POST {WIN_AI_URL}/v1/jobs`（`type=tts`、`options.model="zonos3-mini"`、`language=zh-Hans`；含参考音时 multipart 上传 `reference_audio`，无 `reference_texts`）→ 轮询 `GET /v1/jobs/{id}` → 下载 `audio.wav` |
+| `Ming-3.0-tts-0.5B` | Win_AI_Server（Ming） | `POST {WIN_AI_URL}/v1/jobs`（`type=tts`，`options.model` 省略用默认 `ming-tts`；含参考音时 multipart 上传 `reference_audio`）→ 轮询 `GET /v1/jobs/{id}` → 下载 `audio.wav` |
 
-适配层只处理**单段**文本，不再切段；分段由调用方负责。参考音频从 `references[0].audio_path` 的 base64 data URL 解码；adapter 按容器魔数识别真实格式（trans_app 会把大参考音转 opus 但仍声明 `audio/wav`），Zonos 重新按真实 MIME 编码 data URL，Ming 按真实扩展名作为 `reference_audio` 上传。参考文本 `references[0].text` 非空时作为 Ming 的 `reference_texts`。
+两个本地模型共享同一个 Win_AI_Server 单队列与单模型驻留，由服务自身串行排队；适配层仍为两个后端各设独立并发上限（默认 1）。
+
+适配层只处理**单段**文本，不再切段；分段由调用方负责。参考音频从 `references[0].audio_path` 的 base64 data URL 解码；adapter 按容器魔数识别真实格式（trans_app 会把大参考音转 opus 但仍声明 `audio/wav`），按真实扩展名与 MIME 作为 `reference_audio` 上传（ZONOS3-Mini 最多 1 个参考音）。参考文本 `references[0].text` 非空时只作为 Ming 的 `reference_texts`；ZONOS3-Mini 不接受该字段，适配层不发送。ZONOS3-Mini 只接受中文：适配层把 trans_app 的 `zh-Hans`、旧配置的 `cmn` 等中文别名统一映射为 `zh-Hans`（Win_AI_Server 再映射到官方 `cmn`），其他语言在提交前拒绝。
 
 ## 安装与启动（生产唯一入口）
 
@@ -98,14 +100,13 @@ WS 入口挂在与 HTTP 同一个应用上，路径 `/ws`，共用同一个 host
 | `SGLANG_URL` | `http://localhost:8000/v1/audio/speech` | SGLang/MOSS 上游端点，必须写完整 http(s) 地址 |
 | `SGLANG_TIMEOUT_SECONDS` | `3600` | SGLang 单次 HTTP 超时（秒） |
 | `SGLANG_MAX_ATTEMPTS` | `3` | SGLang 生成+质检最大尝试次数（含首次；保持原 MOSS 行为） |
-| `ZONOS3_URL` | `http://127.0.0.1:1920` | ZONOS3-Mini 服务根地址（不带 `/v2/generate`） |
-| `ZONOS3_TIMEOUT_SECONDS` | `1800` | ZONOS3 单次 HTTP 超时（秒） |
-| `ZONOS3_CONCURRENCY` | `1` | ZONOS3 上游并发上限（信号量；CPU 服务默认单并发） |
-| `ZONOS3_MAX_ATTEMPTS` | `1` | ZONOS3 生成+质检最大尝试次数（含首次；默认不重复慢速合成） |
-| `MING_URL` | `http://127.0.0.1:8101` | Win_AI_Server 根地址（不带 `/v1/jobs`） |
+| `WIN_AI_URL` | `http://127.0.0.1:8101` | Win_AI_Server 根地址（不带 `/v1/jobs`）；ZONOS3-Mini 与 Ming 共用。旧名 `MING_URL` 仍被接受，两者同时设置时必须一致；旧 `ZONOS3_URL` 已废弃并被忽略 |
+| `ZONOS3_TIMEOUT_SECONDS` | `1800` | ZONOS3-Mini 单个 Job 总预算（秒；提交 + 轮询 + 下载）；生产长段建议不低于 300 |
+| `ZONOS3_CONCURRENCY` | `1` | ZONOS3-Mini 在途 Job 上限（信号量；CPU 单并发） |
+| `ZONOS3_MAX_ATTEMPTS` | `1` | ZONOS3-Mini 生成+质检最大尝试次数（含首次；默认不重复慢速合成） |
 | `MING_TIMEOUT_SECONDS` | `600` | Ming 单个 Job 总预算（秒；提交 + 轮询 + 下载） |
 | `MING_CONCURRENCY` | `1` | Ming 在途 Job 上限（信号量；Win_AI_Server 串行执行） |
-| `MING_POLL_INTERVAL_SECONDS` | `1.0` | Ming 轮询间隔（秒） |
+| `MING_POLL_INTERVAL_SECONDS` | `1.0` | Win_AI_Server Job 轮询间隔（秒）；ZONOS3-Mini 与 Ming 共用 |
 | `MING_MAX_ATTEMPTS` | `1` | Ming 生成+质检最大尝试次数（含首次） |
 | `AUDIO_DIR` | `static_audio` | 产物目录，启动期校验存在且可写 |
 | `DISK_USAGE_START` | `0.80` | 起压线：已用率不高于此值时，成功产物不按时间删 |
@@ -114,9 +115,9 @@ WS 入口挂在与 HTTP 同一个应用上，路径 `/ws`，共用同一个 host
 | `RETENTION_FLOOR_SECONDS` | `300` | 保留时间下限（秒） |
 | `RETENTION_MAX_SECONDS` | `1800` | 保留时间上限（秒），在 `DISK_USAGE_START` 处生效 |
 
-已用率按小数写（`0.9`，不是 `90`）。五个值在启动期校验，非法即拒绝启动。三个后端的 URL、超时、尝试次数，以及 ZONOS3 / Ming 的并发与 Ming 轮询间隔也在启动期校验（正整数 / 正数 / 完整 http(s) 地址），非法即拒绝启动。
+已用率按小数写（`0.9`，不是 `90`）。五个值在启动期校验，非法即拒绝启动。两个上游地址（`SGLANG_URL` / `WIN_AI_URL`，或旧名 `MING_URL`）与三个后端的超时、并发、尝试次数、轮询间隔也在启动期校验（正整数 / 正数 / 完整 http(s) 地址），非法即拒绝启动。
 
-`ZONOS3_MAX_ATTEMPTS` / `MING_MAX_ATTEMPTS` 默认 1：本地 CPU/NPU 单段慢，适配层内重试会重复合成并放大总耗时；失败由任务终态回报调用方，再由上层按自己的策略重试。SGLang 并发保持原行为（由全局 `MAX_CONCURRENT_TASKS` 与上游容量控制，不另设信号量）；ZONOS3 / Ming 的并发限制用后端级信号量实现，在途任务排队等待信号量；不改变同一 `task_id` 互斥重跑语义。Ming 单次轮询/下载的 HTTP 超时（上限 30 秒）或总预算耗尽都映射为 `tts_upstream_timeout`，不在适配层内隐式重试；超时只结束本次轮询并回报失败，已提交到 Win_AI_Server 的 Job 可能继续执行（其 Job 不支持取消运行中任务）。
+`ZONOS3_MAX_ATTEMPTS` / `MING_MAX_ATTEMPTS` 默认 1：本地 CPU/NPU 单段慢，适配层内重试会重复合成并放大总耗时；失败由任务终态回报调用方，再由上层按自己的策略重试。SGLang 并发保持原行为（由全局 `MAX_CONCURRENT_TASKS` 与上游容量控制，不另设信号量）；ZONOS3 / Ming 的并发限制用后端级信号量实现，在途任务排队等待信号量；不改变同一 `task_id` 互斥重跑语义。ZONOS3 / Ming 共用 Win_AI_Server Job 客户端：单次提交/查询/下载的 HTTP 超时（上限 30 秒）或总预算耗尽都映射为 `tts_upstream_timeout`，不在适配层内隐式重试；Job 失败（`failed` / `cancelled` / `interrupted`）映射为 `tts_upstream_job_failed`。超时只结束本次轮询并回报失败，已提交到 Win_AI_Server 的 Job 可能继续执行（其 Job 不支持取消运行中任务）。
 
 ### 包源
 
@@ -131,7 +132,7 @@ uv lock --index-url https://pypi.org/simple
 
 配置不合法或运行前置缺失时，**一次性报完所有问题**并拒绝启动，不会拖到某个 TTS 任务中途才炸：
 
-- `PORT` 范围、`SGLANG_URL` / `ZONOS3_URL` / `MING_URL` 形态，以及各后端超时、并发、尝试次数与轮询间隔
+- `PORT` 范围、`SGLANG_URL` / `WIN_AI_URL`（或旧名 `MING_URL`）形态，以及各后端超时、并发、尝试次数与轮询间隔
 - `AUDIO_DIR` 所在目录可创建且可写
 - ffmpeg 存在**且编译了 libopus 编码器**——否则首个任务才会失败
 - Python 版本下限
@@ -246,7 +247,7 @@ asyncProxyServer/
 ├── log_sink.py                日志折行渲染 + 有界队列批量落盘
 ├── retention.py               磁盘用量 → 保留时间映射（纯函数）
 ├── tts_quality.py             时长挤碎 / 拉伸检测
-├── tts_backends.py            按 model 路由 SGLang / ZONOS3 / Ming 的适配层
+├── tts_backends.py            按 model 路由 SGLang / Win_AI_Server（ZONOS3、Ming）的适配层
 ├── conftest.py                让 test/ 下的测试能导入项目根模块
 ├── start_asyncProxyServer.sh  生产唯一入口：装依赖 + pm2 启动
 ├── pyproject.toml             依赖声明（钉版本）

@@ -32,11 +32,11 @@ DEFAULT_PORT = 6006
 DEFAULT_SGLANG_URL = "http://localhost:8000/v1/audio/speech"
 DEFAULT_SGLANG_TIMEOUT_SECONDS = 3600
 DEFAULT_SGLANG_MAX_ATTEMPTS = 3
-DEFAULT_ZONOS3_URL = "http://127.0.0.1:1920"
+DEFAULT_WIN_AI_URL = "http://127.0.0.1:8101"
+"""WIN_AI_URL 默认值；旧名 MING_URL 仍被接受（两者同时设置时必须一致）。"""
 DEFAULT_ZONOS3_TIMEOUT_SECONDS = 1800
 DEFAULT_ZONOS3_CONCURRENCY = 1
 DEFAULT_ZONOS3_MAX_ATTEMPTS = 1
-DEFAULT_MING_URL = "http://127.0.0.1:8101"
 DEFAULT_MING_TIMEOUT_SECONDS = 600
 DEFAULT_MING_CONCURRENCY = 1
 DEFAULT_MING_POLL_INTERVAL_SECONDS = 1.0
@@ -80,11 +80,10 @@ class ServerEnv:
     sglang_url: str
     sglang_timeout_seconds: int
     sglang_max_attempts: int
-    zonos3_url: str
+    win_ai_url: str
     zonos3_timeout_seconds: int
     zonos3_concurrency: int
     zonos3_max_attempts: int
-    ming_url: str
     ming_timeout_seconds: int
     ming_concurrency: int
     ming_poll_interval_seconds: float
@@ -99,11 +98,10 @@ class ServerEnv:
             f"SGLANG_URL={self.sglang_url}",
             f"SGLANG_TIMEOUT_SECONDS={self.sglang_timeout_seconds}",
             f"SGLANG_MAX_ATTEMPTS={self.sglang_max_attempts}",
-            f"ZONOS3_URL={self.zonos3_url}",
+            f"WIN_AI_URL={self.win_ai_url}",
             f"ZONOS3_TIMEOUT_SECONDS={self.zonos3_timeout_seconds}",
             f"ZONOS3_CONCURRENCY={self.zonos3_concurrency}",
             f"ZONOS3_MAX_ATTEMPTS={self.zonos3_max_attempts}",
-            f"MING_URL={self.ming_url}",
             f"MING_TIMEOUT_SECONDS={self.ming_timeout_seconds}",
             f"MING_CONCURRENCY={self.ming_concurrency}",
             f"MING_POLL_INTERVAL_SECONDS={self.ming_poll_interval_seconds:g}",
@@ -219,6 +217,29 @@ def _check_base_url(name: str, value: str, problems: list[str]) -> None:
         problems.append(f"{name}={value!r} 应为服务根地址，不要包含接口路径")
 
 
+def _resolve_win_ai_url(problems: list[str]) -> str:
+    """统一读取 Win_AI_Server 根地址：WIN_AI_URL 为准，兼容旧名 MING_URL。
+
+    旧 ZONOS3_URL 已废弃并被忽略；ZONOS3-Mini 与 Ming 共享同一 Win_AI_Server。
+    """
+    direct = (os.environ.get("WIN_AI_URL") or "").strip()
+    legacy = (os.environ.get("MING_URL") or "").strip()
+    if direct and legacy and direct.rstrip("/") != legacy.rstrip("/"):
+        problems.append(
+            f"WIN_AI_URL={direct!r} 与旧名 MING_URL={legacy!r} 同时设置且不一致；请只设置 WIN_AI_URL"
+        )
+        source_name, raw = "WIN_AI_URL", direct
+    elif direct:
+        source_name, raw = "WIN_AI_URL", direct
+    elif legacy:
+        source_name, raw = "MING_URL", legacy
+    else:
+        source_name, raw = "WIN_AI_URL", DEFAULT_WIN_AI_URL
+    url = raw.rstrip("/")
+    _check_base_url(source_name, url, problems)
+    return url
+
+
 def _check_ffmpeg(problems: list[str]) -> None:
     binary = shutil.which("ffmpeg")
     if binary is None:
@@ -300,16 +321,13 @@ def load_server_env() -> ServerEnv:
     host = _read("HOST", DEFAULT_HOST)
     port = _check_port(_read("PORT", str(DEFAULT_PORT)), problems)
     sglang_url = _read("SGLANG_URL", DEFAULT_SGLANG_URL)
-    zonos3_url = _read("ZONOS3_URL", DEFAULT_ZONOS3_URL).rstrip("/")
-    ming_url = _read("MING_URL", DEFAULT_MING_URL).rstrip("/")
+    win_ai_url = _resolve_win_ai_url(problems)
     audio_dir = _read("AUDIO_DIR", DEFAULT_AUDIO_DIR)
 
     if not host:
         problems.append(f"HOST 为空，请检查 {ENV_FILE_HINT}")
     _check_python(problems)
     _check_http_url("SGLANG_URL", sglang_url, problems)
-    _check_base_url("ZONOS3_URL", zonos3_url, problems)
-    _check_base_url("MING_URL", ming_url, problems)
     _check_writable_dir(audio_dir, "AUDIO_DIR", problems)
     _check_ffmpeg(problems)
 
@@ -404,7 +422,7 @@ def load_server_env() -> ServerEnv:
         sglang_max_attempts=(
             DEFAULT_SGLANG_MAX_ATTEMPTS if sglang_max_attempts is None else sglang_max_attempts
         ),
-        zonos3_url=zonos3_url,
+        win_ai_url=win_ai_url,
         zonos3_timeout_seconds=(
             DEFAULT_ZONOS3_TIMEOUT_SECONDS if zonos3_timeout is None else zonos3_timeout
         ),
@@ -414,7 +432,6 @@ def load_server_env() -> ServerEnv:
         zonos3_max_attempts=(
             DEFAULT_ZONOS3_MAX_ATTEMPTS if zonos3_max_attempts is None else zonos3_max_attempts
         ),
-        ming_url=ming_url,
         ming_timeout_seconds=(
             DEFAULT_MING_TIMEOUT_SECONDS if ming_timeout is None else ming_timeout
         ),

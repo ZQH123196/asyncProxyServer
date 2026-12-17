@@ -5,8 +5,9 @@
 由执行器写进任务表，调用方据此区分超时、上游 HTTP 错误与任务失败。
 
 路由规则：
-- model 为 ZONOS3-Mini：ZonosBackend，POST {ZONOS3_URL}/v2/generate（JSON，返回 WAV）。
-- model 为 Ming-3.0-tts-0.5B：MingBackend，POST {MING_URL}/v1/jobs（multipart）
+- model 为 ZONOS3-Mini：ZonosBackend，经 Win_AI_Server 统一 Job API
+  POST {WIN_AI_URL}/v1/jobs（options.model=zonos3-mini）提交 → 轮询 → 下载 audio.wav。
+- model 为 Ming-3.0-tts-0.5B：MingBackend，同一 Job API（options.model 省略）
   提交 → 轮询 → 下载 audio.wav。
 - 其余（含未携带 model 与 MOSS 模型）：SglangBackend，把原始请求体原样转发到
   SGLANG_URL，保持原有 MOSS 路径不变。
@@ -27,9 +28,10 @@ import requests
 
 ZONOS3_MODEL = "ZONOS3-Mini"
 MING_MODEL = "Ming-3.0-tts-0.5B"
+WIN_AI_ZONOS_MODEL = "zonos3-mini"
 
 _MAX_HTTP_TIMEOUT_SECONDS = 30.0
-"""Ming 单次提交/查询/下载的 HTTP 超时上限；总预算仍由 timeout_seconds 控制。"""
+"""Win_AI_Server Job 单次提交/查询/下载的 HTTP 超时上限；总预算仍由 timeout_seconds 控制。"""
 
 _EXCERPT_LIMIT = 500
 
@@ -53,8 +55,8 @@ class ReferenceAudio:
 
 
 @dataclass(frozen=True)
-class MingSubmission:
-    """Ming 提交所需的请求 JSON 与可选参考音频文件。"""
+class WinAiJobSubmission:
+    """Win_AI_Server `/v1/jobs` 提交所需的请求 JSON 与可选参考音频文件。"""
 
     payload: dict[str, Any]
     request_json: str
@@ -168,26 +170,29 @@ def _require_language(body_json: dict[str, Any]) -> str:
 
 
 _ZONOS_LANGUAGE_ALIASES = {
-    "zh-hans": "cmn",
-    "zh-cn": "cmn",
-    "zh": "cmn",
-    "zh-tw": "cmn",
-    "zh-hant": "cmn",
-    "chinese": "cmn",
-    "mandarin": "cmn",
-    "cmn": "cmn",
-    "en-us": "en_us",
-    "en": "en_us",
-    "english": "en_us",
+    "zh-hans": "zh-Hans",
+    "zh-cn": "zh-Hans",
+    "zh": "zh-Hans",
+    "zh-tw": "zh-Hans",
+    "zh-hant": "zh-Hans",
+    "chinese": "zh-Hans",
+    "mandarin": "zh-Hans",
+    "cmn": "zh-Hans",
 }
 
 
 def to_zonos_language(raw: str) -> str:
-    """trans_app 的 RFC 5646 语言码 / 名称 → Zonos text normalization 语言码。"""
+    """trans_app 的语言码（含旧配置的 cmn）→ Win_AI_Server ZONOS3-Mini 语言 id。
+
+    ZONOS3-Mini 只接受 `zh` 与 `zh-Hans`，Win_AI_Server 再映射到官方 `cmn`。
+    """
     key = raw.strip().lower()
     if key in _ZONOS_LANGUAGE_ALIASES:
         return _ZONOS_LANGUAGE_ALIASES[key]
-    return key.replace("-", "_")
+    raise TtsBackendError(
+        f"ZONOS3-Mini 只支持中文（zh 或 zh-Hans），收到 language={raw!r}",
+        "tts_invalid_request",
+    )
 
 
 _MING_LANGUAGE_ALIASES = {
@@ -227,45 +232,52 @@ def to_ming_language(raw: str) -> str:
     return _MING_LANGUAGE_ALIASES.get(key, key)
 
 
-def build_zonos_payload(body_json: dict[str, Any]) -> dict[str, Any]:
-    """把异步代理请求体转成 ZONOS3 `/v2/generate` 的 JSON 请求体。"""
-    payload: dict[str, Any] = {
-        "text": _require_text(body_json),
-        "language": to_zonos_language(_require_language(body_json)),
-        "stream": False,
-        "format": "wav",
-        "text_normalization": True,
-    }
-    # 本机 ggml 部署只带 spk-encoder.gguf，未带 raw-reference 的 encoder/teacher；
-    # 必须显式选 embedding 模式（无参考音时也显式声明，避免走默认 reference 模式 400）。
-    payload["speaker_mode"] = "embedding"
-    reference = extract_reference(body_json)
-    if reference is not None:
-        encoded = base64.b64encode(reference.audio_bytes).decode("ascii")
-        payload["speaker_audio_base64"] = f"data:{reference.mime_type};base64,{encoded}"
-        payload["speaker_audio_name"] = f"reference.{reference.extension}"
-    return payload
-
-
-def build_ming_submission(body_json: dict[str, Any]) -> MingSubmission:
+def build_win_ai_submission(
+    body_json: dict[str, Any],
+    *,
+    model: str | None,
+    language: str,
+    include_reference_texts: bool,
+) -> WinAiJobSubmission:
     """把异步代理请求体转成 Win_AI_Server `/v1/jobs` 的 type=tts 提交。"""
-    options: dict[str, Any] = {
-        "text": _require_text(body_json),
-        "language": to_ming_language(_require_language(body_json)),
-    }
+    options: dict[str, Any] = {}
+    if model is not None:
+        options["model"] = model
+    options["text"] = _require_text(body_json)
+    options["language"] = language
     reference = extract_reference(body_json)
-    if reference is not None and reference.text.strip():
+    if include_reference_texts and reference is not None and reference.text.strip():
         options["reference_texts"] = [reference.text]
     payload = {"type": "tts", "options": options}
     request_json = json.dumps(payload, ensure_ascii=False)
     if reference is None:
-        return MingSubmission(payload=payload, request_json=request_json)
-    return MingSubmission(
+        return WinAiJobSubmission(payload=payload, request_json=request_json)
+    return WinAiJobSubmission(
         payload=payload,
         request_json=request_json,
         filename=f"reference.{reference.extension}",
         audio_bytes=reference.audio_bytes,
         mime_type=reference.mime_type,
+    )
+
+
+def build_ming_submission(body_json: dict[str, Any]) -> WinAiJobSubmission:
+    """Ming：options.model 省略（默认 ming-tts），支持 reference_texts。"""
+    return build_win_ai_submission(
+        body_json,
+        model=None,
+        language=to_ming_language(_require_language(body_json)),
+        include_reference_texts=True,
+    )
+
+
+def build_zonos_submission(body_json: dict[str, Any]) -> WinAiJobSubmission:
+    """ZONOS3-Mini：显式 options.model=zonos3-mini，不发送 reference_texts。"""
+    return build_win_ai_submission(
+        body_json,
+        model=WIN_AI_ZONOS_MODEL,
+        language=to_zonos_language(_require_language(body_json)),
+        include_reference_texts=False,
     )
 
 
@@ -331,59 +343,15 @@ class SglangBackend:
         return response.content
 
 
-class ZonosBackend:
-    """ZONOS3-Mini 官方 HTTP 服务适配。"""
+class WinAiJobBackend:
+    """Win_AI_Server `/v1/jobs` 通用异步 Job 客户端：提交 → 轮询 → 下载 audio.wav。
 
-    name = "zonos3"
+    子类只决定提交请求形状（`_build_submission`）、日志/错误标签与后端名；
+    轮询、超时预算、失败映射与 artifact 下载逻辑共用。
+    """
 
-    def __init__(
-        self,
-        *,
-        url: str,
-        timeout_seconds: int,
-        concurrency: int,
-        max_attempts: int,
-        http: Any = requests,
-    ) -> None:
-        self.url = url.rstrip("/")
-        self.timeout_seconds = timeout_seconds
-        self.max_attempts = max_attempts
-        self._http = http
-        self._semaphore = threading.BoundedSemaphore(concurrency)
-
-    def generate(self, body_json: dict[str, Any], raw_body: bytes) -> bytes:
-        payload = build_zonos_payload(body_json)
-        endpoint = f"{self.url}/v2/generate"
-        with self._semaphore:
-            try:
-                response = self._http.post(
-                    endpoint,
-                    json=payload,
-                    timeout=self.timeout_seconds,
-                )
-            except requests.Timeout as exc:
-                raise TtsBackendError(
-                    f"ZONOS3 请求超时（{self.timeout_seconds}s）：{exc}",
-                    "tts_upstream_timeout",
-                ) from exc
-            except requests.RequestException as exc:
-                raise TtsBackendError(f"ZONOS3 请求失败：{exc}", "tts_upstream_http_error") from exc
-        _ensure_2xx(response, "ZONOS3", "语音合成")
-        content = response.content
-        if not _is_wav_bytes(content):
-            content_type = getattr(response, "headers", {}).get("Content-Type", "")
-            excerpt = bytes(content[:200]).decode("utf-8", errors="replace").strip()
-            raise TtsBackendError(
-                f"ZONOS3 返回的不是 WAV 音频（Content-Type={content_type!r}）：{excerpt}",
-                "tts_upstream_invalid_response",
-            )
-        return content
-
-
-class MingBackend:
-    """Win_AI_Server（Ming-3.0-tts-0.5B）异步 Job 适配。"""
-
-    name = "ming"
+    name: str = ""
+    label: str = ""
 
     def __init__(
         self,
@@ -406,8 +374,11 @@ class MingBackend:
         self._monotonic = monotonic
         self._semaphore = threading.BoundedSemaphore(concurrency)
 
+    def _build_submission(self, body_json: dict[str, Any]) -> WinAiJobSubmission:
+        raise NotImplementedError
+
     def generate(self, body_json: dict[str, Any], raw_body: bytes) -> bytes:
-        submission = build_ming_submission(body_json)
+        submission = self._build_submission(body_json)
         with self._semaphore:
             deadline = self._monotonic() + self.timeout_seconds
             job_id = self._submit(submission, deadline)
@@ -420,7 +391,7 @@ class MingBackend:
             location = f"job_id={job_id}" if job_id else "提交前"
             status = f" last_status={last_status}" if last_status else ""
             raise TtsBackendError(
-                f"Ming TTS 任务超时（{self.timeout_seconds}s，{location}{status}）",
+                f"{self.label} TTS 任务超时（{self.timeout_seconds}s，{location}{status}）",
                 "tts_upstream_timeout",
             )
         return max(0.1, min(_MAX_HTTP_TIMEOUT_SECONDS, remaining))
@@ -431,16 +402,16 @@ class MingBackend:
             return request(timeout)
         except requests.Timeout as exc:
             raise TtsBackendError(
-                f"Ming TTS {action}{location} 超时：{exc}",
+                f"{self.label} TTS {action}{location} 超时：{exc}",
                 "tts_upstream_timeout",
             ) from exc
         except requests.RequestException as exc:
             raise TtsBackendError(
-                f"Ming TTS {action}{location} 请求失败：{exc}",
+                f"{self.label} TTS {action}{location} 请求失败：{exc}",
                 "tts_upstream_http_error",
             ) from exc
 
-    def _submit(self, submission: MingSubmission, deadline: float) -> str:
+    def _submit(self, submission: WinAiJobSubmission, deadline: float) -> str:
         jobs_url = f"{self.url}/v1/jobs"
         timeout = self._remaining_timeout(deadline)
         if submission.audio_bytes is not None:
@@ -471,12 +442,12 @@ class MingBackend:
                 ),
                 timeout,
             )
-        _ensure_2xx(response, "Ming", "提交任务")
-        data = _json_object(response, "Ming", "提交任务")
+        _ensure_2xx(response, self.label, "提交任务")
+        data = _json_object(response, self.label, "提交任务")
         job_id = data.get("job_id")
         if not isinstance(job_id, str) or not job_id:
             raise TtsBackendError(
-                f"Ming 提交任务响应缺少 job_id：{_response_excerpt(response)}",
+                f"{self.label} 提交任务响应缺少 job_id：{_response_excerpt(response)}",
                 "tts_upstream_invalid_response",
             )
         return job_id
@@ -494,12 +465,12 @@ class MingBackend:
                 timeout,
                 job_id,
             )
-            _ensure_2xx(response, "Ming", f"查询任务 job_id={job_id}")
-            detail = _json_object(response, "Ming", "查询任务")
+            _ensure_2xx(response, self.label, f"查询任务 job_id={job_id}")
+            detail = _json_object(response, self.label, "查询任务")
             status = detail.get("status")
             if not isinstance(status, str):
                 raise TtsBackendError(
-                    f"Ming 查询任务响应缺少 status（job_id={job_id}）",
+                    f"{self.label} 查询任务响应缺少 status（job_id={job_id}）",
                     "tts_upstream_invalid_response",
                 )
             if status == "succeeded":
@@ -514,12 +485,12 @@ class MingBackend:
                 else:
                     detail_text = str(error or "")
                 raise TtsBackendError(
-                    f"Ming TTS 任务失败 job_id={job_id} status={status} {detail_text}".strip(),
+                    f"{self.label} TTS 任务失败 job_id={job_id} status={status} {detail_text}".strip(),
                     "tts_upstream_job_failed",
                 )
             if status not in ("queued", "running"):
                 raise TtsBackendError(
-                    f"Ming 查询任务返回未知 status={status!r}（job_id={job_id}）",
+                    f"{self.label} 查询任务返回未知 status={status!r}（job_id={job_id}）",
                     "tts_upstream_invalid_response",
                 )
             last_status = status
@@ -545,16 +516,35 @@ class MingBackend:
             timeout,
             job_id,
         )
-        _ensure_2xx(response, "Ming", f"下载 audio.wav job_id={job_id}")
+        _ensure_2xx(response, self.label, f"下载 audio.wav job_id={job_id}")
         content = response.content
         if not _is_wav_bytes(content):
             excerpt = bytes(content[:200]).decode("utf-8", errors="replace").strip()
             raise TtsBackendError(
-                f"Ming 下载结果不是 WAV 音频（job_id={job_id}）：{excerpt}",
+                f"{self.label} 下载结果不是 WAV 音频（job_id={job_id}）：{excerpt}",
                 "tts_upstream_invalid_response",
             )
         return content
 
+
+class ZonosBackend(WinAiJobBackend):
+    """ZONOS3-Mini 经 Win_AI_Server 统一 Job API 适配。"""
+
+    name = "zonos3"
+    label = "ZONOS3"
+
+    def _build_submission(self, body_json: dict[str, Any]) -> WinAiJobSubmission:
+        return build_zonos_submission(body_json)
+
+
+class MingBackend(WinAiJobBackend):
+    """Win_AI_Server（Ming-3.0-tts-0.5B）异步 Job 适配。"""
+
+    name = "ming"
+    label = "Ming"
+
+    def _build_submission(self, body_json: dict[str, Any]) -> WinAiJobSubmission:
+        return build_ming_submission(body_json)
 
 @dataclass
 class BackendSet:
@@ -581,13 +571,14 @@ def build_backends(env: Any) -> BackendSet:
             max_attempts=env.sglang_max_attempts,
         ),
         zonos3=ZonosBackend(
-            url=env.zonos3_url,
+            url=env.win_ai_url,
             timeout_seconds=env.zonos3_timeout_seconds,
             concurrency=env.zonos3_concurrency,
             max_attempts=env.zonos3_max_attempts,
+            poll_interval_seconds=env.ming_poll_interval_seconds,
         ),
         ming=MingBackend(
-            url=env.ming_url,
+            url=env.win_ai_url,
             timeout_seconds=env.ming_timeout_seconds,
             concurrency=env.ming_concurrency,
             max_attempts=env.ming_max_attempts,
