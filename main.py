@@ -23,6 +23,7 @@ import executor
 import task_store
 import ws_endpoint
 import ws_operations
+from tts_backends import build_backends
 from tts_quality import assess_tts_audio_duration, generate_with_quality_retry
 
 # 落盘缓冲由 AsyncLineSink 统一控制：日志经有界队列交给后台线程攒批写。
@@ -33,7 +34,6 @@ sys.stderr.reconfigure(encoding='utf-8', errors='replace', line_buffering=True)
 
 SNAPSHOT_INTERVAL = 30   # 运行中任务快照打印间隔：30秒
 IDLE_HEARTBEAT_INTERVAL = 5 * 60  # 待机心跳打印间隔：5分钟
-TTS_MAX_RETRIES = 3      # TTS 生成最大重试次数（含首次）
 ENCODE_CONCURRENCY = max(1, os.cpu_count() // 10)  # opus 编码并发上限：CPU 密集，限为核数 1/10 向下取整（至少 1）
 MAX_RERUN_ROUNDS = 3     # 同一 task_id 因重复提交而接着跑的轮数上限：防调用方疯狂重试占住线程
 OPUS_SAMPLE_RATE = 48000  # opus 产物采样率：与仓库交付音轨一致，显式钉住，不靠 libopus 隐式行为
@@ -154,6 +154,8 @@ AUDIO_DIR = SERVER_ENV.audio_dir
 SGLANG_URL = SERVER_ENV.sglang_url
 RETENTION = SERVER_ENV.retention
 MAX_CONCURRENT_TASKS = SERVER_ENV.max_concurrent_tasks
+_TTS_BACKENDS = build_backends(SERVER_ENV)
+"""三个后端（SGLANG 默认、ZONOS3、Ming）的客户端集合，按请求 model 路由。"""
 """同时转发的任务上限。
 
 转发端不设 64 这类人工小上限：容量必须高于上游准入，排队才会发生在模型侧。
@@ -215,8 +217,8 @@ def _scan_artifacts(failed_ids: set[str], active_ids: set[str]) -> list[_Artifac
     """枚举可清理的产物。
 
     pending/processing 任务的文件一律不入候选：它们可能正被写入或尚未编码完成。
-    TTS 单次请求超时上限是 3600 秒，保留时间压到 5 分钟后，若把它们纳入候选，
-    清理线程会删掉正在生成的音频与文本。
+    TTS 单次请求超时按后端配置（默认最长 3600 秒），保留时间压到 5 分钟后，
+    若把它们纳入候选，清理线程会删掉正在生成的音频与文本。
     """
     artifacts: list[_Artifact] = []
     with os.scandir(AUDIO_DIR) as entries:
@@ -586,6 +588,14 @@ def _run_tts_task(task_id: str, raw_body: bytes) -> str:
     try:
         body_json = json.loads(raw_body)
         input_text = body_json.get("input", "")
+        model_name = body_json.get("model")
+        backend = _TTS_BACKENDS.for_model(model_name)
+        log_event(
+            "task_backend_selected",
+            task_id=task_id,
+            backend=backend.name,
+            model=model_name if isinstance(model_name, str) else "",
+        )
 
         # 文本开跑即落盘：失败任务（质检不合格/请求异常）也要留文本供 debug
         with open(os.path.join(AUDIO_DIR, f"{task_id}.txt"), "w", encoding="utf-8") as f:
@@ -595,14 +605,7 @@ def _run_tts_task(task_id: str, raw_body: bytes) -> str:
         wav_path = os.path.join(AUDIO_DIR, wav_name)
 
         def generate_audio() -> bytes:
-            response = requests.post(
-                SGLANG_URL,
-                data=raw_body,
-                headers={"Content-Type": "application/json"},
-                timeout=3600
-            )
-            response.raise_for_status()
-            return response.content
+            return backend.generate(body_json, raw_body)
 
         def validate_audio(audio_content: bytes) -> dict:
             with open(wav_path, "wb") as f:
@@ -615,7 +618,7 @@ def _run_tts_task(task_id: str, raw_body: bytes) -> str:
                     "quality_check_error",
                     task_id=task_id,
                     attempt=attempt,
-                    max_retries=TTS_MAX_RETRIES,
+                    max_retries=backend.max_attempts,
                     error=str(error),
                 )
                 return
@@ -624,19 +627,20 @@ def _run_tts_task(task_id: str, raw_body: bytes) -> str:
                 "quality_check_failed",
                 task_id=task_id,
                 attempt=attempt,
-                max_retries=TTS_MAX_RETRIES,
+                max_retries=backend.max_attempts,
                 diag=quality.get("diag", "未知质量问题") if quality else "未知质量问题",
             )
 
         audio_content, quality_result, attempt = generate_with_quality_retry(
             generate_audio,
             validate_audio,
-            max_retries=TTS_MAX_RETRIES,
+            max_retries=backend.max_attempts,
             on_failure=on_quality_failure,
         )
         log_event(
             "quality_check_passed",
             task_id=task_id,
+            backend=backend.name,
             attempt=attempt,
             diag=quality_result["diag"],
         )
@@ -652,6 +656,7 @@ def _run_tts_task(task_id: str, raw_body: bytes) -> str:
             "task_done",
             task_id=task_id,
             status="success",
+            backend=backend.name,
             result=opus_name,
             src_bytes=len(audio_content),
             opus_bytes=int(os.path.getsize(opus_path)),

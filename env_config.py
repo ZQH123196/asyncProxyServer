@@ -6,6 +6,7 @@
 （携带全部问题项），由 main.py 打印后退出。
 """
 
+import math
 import os
 import re
 import shutil
@@ -29,6 +30,17 @@ ENV_FILE_HINT = ".env（与 main.py 同目录，可手工创建）"
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 6006
 DEFAULT_SGLANG_URL = "http://localhost:8000/v1/audio/speech"
+DEFAULT_SGLANG_TIMEOUT_SECONDS = 3600
+DEFAULT_SGLANG_MAX_ATTEMPTS = 3
+DEFAULT_ZONOS3_URL = "http://127.0.0.1:1920"
+DEFAULT_ZONOS3_TIMEOUT_SECONDS = 1800
+DEFAULT_ZONOS3_CONCURRENCY = 1
+DEFAULT_ZONOS3_MAX_ATTEMPTS = 1
+DEFAULT_MING_URL = "http://127.0.0.1:8101"
+DEFAULT_MING_TIMEOUT_SECONDS = 600
+DEFAULT_MING_CONCURRENCY = 1
+DEFAULT_MING_POLL_INTERVAL_SECONDS = 1.0
+DEFAULT_MING_MAX_ATTEMPTS = 1
 DEFAULT_AUDIO_DIR = "static_audio"
 
 # 磁盘用量驱动的保留策略。取值含义见 retention.py 的模块说明。
@@ -66,6 +78,17 @@ class ServerEnv:
     host: str
     port: int
     sglang_url: str
+    sglang_timeout_seconds: int
+    sglang_max_attempts: int
+    zonos3_url: str
+    zonos3_timeout_seconds: int
+    zonos3_concurrency: int
+    zonos3_max_attempts: int
+    ming_url: str
+    ming_timeout_seconds: int
+    ming_concurrency: int
+    ming_poll_interval_seconds: float
+    ming_max_attempts: int
     audio_dir: str
     retention: RetentionPolicy
     max_concurrent_tasks: int
@@ -74,6 +97,17 @@ class ServerEnv:
         return [
             f"监听={self.host}:{self.port}",
             f"SGLANG_URL={self.sglang_url}",
+            f"SGLANG_TIMEOUT_SECONDS={self.sglang_timeout_seconds}",
+            f"SGLANG_MAX_ATTEMPTS={self.sglang_max_attempts}",
+            f"ZONOS3_URL={self.zonos3_url}",
+            f"ZONOS3_TIMEOUT_SECONDS={self.zonos3_timeout_seconds}",
+            f"ZONOS3_CONCURRENCY={self.zonos3_concurrency}",
+            f"ZONOS3_MAX_ATTEMPTS={self.zonos3_max_attempts}",
+            f"MING_URL={self.ming_url}",
+            f"MING_TIMEOUT_SECONDS={self.ming_timeout_seconds}",
+            f"MING_CONCURRENCY={self.ming_concurrency}",
+            f"MING_POLL_INTERVAL_SECONDS={self.ming_poll_interval_seconds:g}",
+            f"MING_MAX_ATTEMPTS={self.ming_max_attempts}",
             f"AUDIO_DIR={self.audio_dir}",
             f"MAX_CONCURRENT_TASKS={self.max_concurrent_tasks}",
             self.retention.describe(),
@@ -133,6 +167,18 @@ def _parse_positive_int(name: str, raw: str, problems: list[str]) -> int | None:
     return value
 
 
+def _parse_positive_float(name: str, raw: str, problems: list[str]) -> float | None:
+    try:
+        value = float(raw)
+    except ValueError:
+        problems.append(f"{name}={raw!r} 不是数字")
+        return None
+    if not math.isfinite(value) or value <= 0:
+        problems.append(f"{name}={value} 必须是大于 0 的有限数字")
+        return None
+    return value
+
+
 def _check_python(problems: list[str]) -> None:
     """解释器版本必须满足 pyproject 的 requires-python。
 
@@ -159,10 +205,18 @@ def _check_writable_dir(directory: str, name: str, problems: list[str]) -> None:
         problems.append(f"{name}={directory} 不可写（音频产物要落在这里）")
 
 
-def _check_sglang_url(value: str, problems: list[str]) -> None:
+def _check_http_url(name: str, value: str, problems: list[str]) -> None:
     parsed = urlparse(value)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        problems.append(f"SGLANG_URL={value!r} 不是完整的 http(s) 地址")
+        problems.append(f"{name}={value!r} 不是完整的 http(s) 地址")
+
+
+def _check_base_url(name: str, value: str, problems: list[str]) -> None:
+    parsed = urlparse(value)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        problems.append(f"{name}={value!r} 不是完整的 http(s) 地址")
+    elif parsed.path not in ("", "/"):
+        problems.append(f"{name}={value!r} 应为服务根地址，不要包含接口路径")
 
 
 def _check_ffmpeg(problems: list[str]) -> None:
@@ -246,12 +300,16 @@ def load_server_env() -> ServerEnv:
     host = _read("HOST", DEFAULT_HOST)
     port = _check_port(_read("PORT", str(DEFAULT_PORT)), problems)
     sglang_url = _read("SGLANG_URL", DEFAULT_SGLANG_URL)
+    zonos3_url = _read("ZONOS3_URL", DEFAULT_ZONOS3_URL).rstrip("/")
+    ming_url = _read("MING_URL", DEFAULT_MING_URL).rstrip("/")
     audio_dir = _read("AUDIO_DIR", DEFAULT_AUDIO_DIR)
 
     if not host:
         problems.append(f"HOST 为空，请检查 {ENV_FILE_HINT}")
     _check_python(problems)
-    _check_sglang_url(sglang_url, problems)
+    _check_http_url("SGLANG_URL", sglang_url, problems)
+    _check_base_url("ZONOS3_URL", zonos3_url, problems)
+    _check_base_url("MING_URL", ming_url, problems)
     _check_writable_dir(audio_dir, "AUDIO_DIR", problems)
     _check_ffmpeg(problems)
 
@@ -279,6 +337,51 @@ def load_server_env() -> ServerEnv:
         _read("MAX_CONCURRENT_TASKS", str(DEFAULT_MAX_CONCURRENT_TASKS)),
         problems,
     )
+    sglang_timeout = _parse_positive_int(
+        "SGLANG_TIMEOUT_SECONDS",
+        _read("SGLANG_TIMEOUT_SECONDS", str(DEFAULT_SGLANG_TIMEOUT_SECONDS)),
+        problems,
+    )
+    sglang_max_attempts = _parse_positive_int(
+        "SGLANG_MAX_ATTEMPTS",
+        _read("SGLANG_MAX_ATTEMPTS", str(DEFAULT_SGLANG_MAX_ATTEMPTS)),
+        problems,
+    )
+    zonos3_timeout = _parse_positive_int(
+        "ZONOS3_TIMEOUT_SECONDS",
+        _read("ZONOS3_TIMEOUT_SECONDS", str(DEFAULT_ZONOS3_TIMEOUT_SECONDS)),
+        problems,
+    )
+    zonos3_concurrency = _parse_positive_int(
+        "ZONOS3_CONCURRENCY",
+        _read("ZONOS3_CONCURRENCY", str(DEFAULT_ZONOS3_CONCURRENCY)),
+        problems,
+    )
+    zonos3_max_attempts = _parse_positive_int(
+        "ZONOS3_MAX_ATTEMPTS",
+        _read("ZONOS3_MAX_ATTEMPTS", str(DEFAULT_ZONOS3_MAX_ATTEMPTS)),
+        problems,
+    )
+    ming_timeout = _parse_positive_int(
+        "MING_TIMEOUT_SECONDS",
+        _read("MING_TIMEOUT_SECONDS", str(DEFAULT_MING_TIMEOUT_SECONDS)),
+        problems,
+    )
+    ming_concurrency = _parse_positive_int(
+        "MING_CONCURRENCY",
+        _read("MING_CONCURRENCY", str(DEFAULT_MING_CONCURRENCY)),
+        problems,
+    )
+    ming_poll_interval = _parse_positive_float(
+        "MING_POLL_INTERVAL_SECONDS",
+        _read("MING_POLL_INTERVAL_SECONDS", f"{DEFAULT_MING_POLL_INTERVAL_SECONDS:g}"),
+        problems,
+    )
+    ming_max_attempts = _parse_positive_int(
+        "MING_MAX_ATTEMPTS",
+        _read("MING_MAX_ATTEMPTS", str(DEFAULT_MING_MAX_ATTEMPTS)),
+        problems,
+    )
     retention = RetentionPolicy(
         start=DEFAULT_DISK_USAGE_START if start is None else start,
         limit=DEFAULT_DISK_USAGE_LIMIT if limit is None else limit,
@@ -295,6 +398,37 @@ def load_server_env() -> ServerEnv:
         host=host,
         port=port,
         sglang_url=sglang_url,
+        sglang_timeout_seconds=(
+            DEFAULT_SGLANG_TIMEOUT_SECONDS if sglang_timeout is None else sglang_timeout
+        ),
+        sglang_max_attempts=(
+            DEFAULT_SGLANG_MAX_ATTEMPTS if sglang_max_attempts is None else sglang_max_attempts
+        ),
+        zonos3_url=zonos3_url,
+        zonos3_timeout_seconds=(
+            DEFAULT_ZONOS3_TIMEOUT_SECONDS if zonos3_timeout is None else zonos3_timeout
+        ),
+        zonos3_concurrency=(
+            DEFAULT_ZONOS3_CONCURRENCY if zonos3_concurrency is None else zonos3_concurrency
+        ),
+        zonos3_max_attempts=(
+            DEFAULT_ZONOS3_MAX_ATTEMPTS if zonos3_max_attempts is None else zonos3_max_attempts
+        ),
+        ming_url=ming_url,
+        ming_timeout_seconds=(
+            DEFAULT_MING_TIMEOUT_SECONDS if ming_timeout is None else ming_timeout
+        ),
+        ming_concurrency=(
+            DEFAULT_MING_CONCURRENCY if ming_concurrency is None else ming_concurrency
+        ),
+        ming_poll_interval_seconds=(
+            DEFAULT_MING_POLL_INTERVAL_SECONDS
+            if ming_poll_interval is None
+            else ming_poll_interval
+        ),
+        ming_max_attempts=(
+            DEFAULT_MING_MAX_ATTEMPTS if ming_max_attempts is None else ming_max_attempts
+        ),
         audio_dir=audio_dir,
         retention=retention,
         max_concurrent_tasks=(

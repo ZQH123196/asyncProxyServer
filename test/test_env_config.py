@@ -18,6 +18,17 @@ ENV_VARS = (
     "HOST",
     "PORT",
     "SGLANG_URL",
+    "SGLANG_TIMEOUT_SECONDS",
+    "SGLANG_MAX_ATTEMPTS",
+    "ZONOS3_URL",
+    "ZONOS3_TIMEOUT_SECONDS",
+    "ZONOS3_CONCURRENCY",
+    "ZONOS3_MAX_ATTEMPTS",
+    "MING_URL",
+    "MING_TIMEOUT_SECONDS",
+    "MING_CONCURRENCY",
+    "MING_POLL_INTERVAL_SECONDS",
+    "MING_MAX_ATTEMPTS",
     "AUDIO_DIR",
     "DISK_USAGE_START",
     "DISK_USAGE_LIMIT",
@@ -105,7 +116,74 @@ class EnvConfigTests(unittest.TestCase):
         # Assert
         self.assertEqual((env.host, env.port), ("0.0.0.0", 6006))
         self.assertEqual(env.sglang_url, "http://localhost:8000/v1/audio/speech")
+        self.assertEqual(env.sglang_timeout_seconds, 3600)
+        self.assertEqual(env.sglang_max_attempts, 3)
+        self.assertEqual(env.zonos3_url, "http://127.0.0.1:1920")
+        self.assertEqual(env.zonos3_timeout_seconds, 1800)
+        self.assertEqual(env.zonos3_concurrency, 1)
+        self.assertEqual(env.zonos3_max_attempts, 1)
+        self.assertEqual(env.ming_url, "http://127.0.0.1:8101")
+        self.assertEqual(env.ming_timeout_seconds, 600)
+        self.assertEqual(env.ming_concurrency, 1)
+        self.assertEqual(env.ming_poll_interval_seconds, 1.0)
+        self.assertEqual(env.ming_max_attempts, 1)
         self.assertTrue(Path(env.audio_dir).is_dir())
+
+    def test_local_backend_settings_are_configurable(self):
+        # Act
+        env = self._load(
+            ZONOS3_URL="http://127.0.0.1:1920/",
+            ZONOS3_TIMEOUT_SECONDS="900",
+            ZONOS3_CONCURRENCY="2",
+            ZONOS3_MAX_ATTEMPTS="2",
+            MING_URL="http://127.0.0.1:8101/",
+            MING_TIMEOUT_SECONDS="120",
+            MING_CONCURRENCY="3",
+            MING_POLL_INTERVAL_SECONDS="0.25",
+            MING_MAX_ATTEMPTS="4",
+        )
+
+        # Assert
+        self.assertEqual(env.zonos3_url, "http://127.0.0.1:1920")
+        self.assertEqual(env.zonos3_timeout_seconds, 900)
+        self.assertEqual(env.zonos3_concurrency, 2)
+        self.assertEqual(env.zonos3_max_attempts, 2)
+        self.assertEqual(env.ming_url, "http://127.0.0.1:8101")
+        self.assertEqual(env.ming_timeout_seconds, 120)
+        self.assertEqual(env.ming_concurrency, 3)
+        self.assertEqual(env.ming_poll_interval_seconds, 0.25)
+        self.assertEqual(env.ming_max_attempts, 4)
+
+    def test_invalid_local_backend_settings_reject_startup_all_at_once(self):
+        # Arrange：一次写错多个新配置，校验必须全部报出
+        with self.assertRaises(StartupConfigError) as ctx:
+            self._load(
+                ZONOS3_URL="localhost:1920",
+                ZONOS3_CONCURRENCY="0",
+                MING_URL="not-a-url",
+                MING_POLL_INTERVAL_SECONDS="0",
+                MING_TIMEOUT_SECONDS="-1",
+            )
+
+        # Assert
+        joined = "；".join(ctx.exception.problems)
+        for name in ("ZONOS3_URL", "ZONOS3_CONCURRENCY", "MING_URL", "MING_POLL_INTERVAL_SECONDS", "MING_TIMEOUT_SECONDS"):
+            self.assertIn(name, joined)
+
+    def test_non_finite_poll_interval_rejects_startup(self):
+        for raw in ("nan", "inf", "-inf"):
+            with self.subTest(raw=raw):
+                with self.assertRaises(StartupConfigError) as ctx:
+                    self._load(MING_POLL_INTERVAL_SECONDS=raw)
+                self.assertIn("MING_POLL_INTERVAL_SECONDS", "；".join(ctx.exception.problems))
+
+    def test_backend_url_must_be_service_root_without_endpoint_path(self):
+        with self.assertRaises(StartupConfigError) as ctx:
+            self._load(ZONOS3_URL="http://127.0.0.1:1920/v2/generate", MING_URL="http://127.0.0.1:8101/v1/jobs")
+
+        joined = "；".join(ctx.exception.problems)
+        self.assertIn("ZONOS3_URL", joined)
+        self.assertIn("MING_URL", joined)
 
     def test_default_retention_policy_turns_usage_into_keep_time(self):
         # 80% 以下不删；85% 是区间中点；90% 起钉在下限 5 分钟。

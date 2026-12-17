@@ -58,3 +58,33 @@ def test_assess_english_tts_duration_uses_word_thresholds():
 
     assert result["passed"] is False
     assert "挤碎" in result["diag"]
+
+
+@pytest.mark.parametrize(
+    ("duration_sec", "char_count"),
+    [
+        (8.133, 31),  # ZONOS3-Mini 实测（本机 CPU，参考音克隆）每字 262ms
+        (5.2, 13),    # Ming-3.0-tts-0.5B 实测（Win_AI_Server NPU）每字 400ms
+    ],
+)
+def test_local_tts_normal_output_passes_quality_gate(duration_sec, char_count):
+    result = assess_tts_audio_duration(duration_sec, "字" * char_count)
+
+    assert result["passed"] is True
+    assert "正常" in result["diag"]
+
+
+def test_retry_exhaustion_preserves_backend_error_code():
+    class BackendTimeout(RuntimeError):
+        error_code = "tts_upstream_timeout"
+
+    def generate_audio():
+        raise BackendTimeout("read timed out")
+
+    def validate_audio(_audio):
+        return {"passed": True, "diag": "正常"}
+
+    with pytest.raises(RuntimeError) as ctx:
+        generate_with_quality_retry(generate_audio, validate_audio, max_retries=1)
+
+    assert ctx.value.error_code == "tts_upstream_timeout"

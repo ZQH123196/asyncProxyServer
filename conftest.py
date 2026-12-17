@@ -46,8 +46,14 @@ def isolated_main(monkeypatch):
     root = _shared_main_tmp()
     monkeypatch.setenv("AUDIO_DIR", os.path.join(root, "audio"))
     monkeypatch.setenv("SGLANG_URL", "http://127.0.0.1:1/v1/audio/speech")
-    for name in ("HOST", "PORT", "DISK_USAGE_START", "DISK_USAGE_LIMIT", "DISK_USAGE_CRITICAL",
-                 "RETENTION_FLOOR_SECONDS", "RETENTION_MAX_SECONDS"):
+    for name in (
+        "HOST", "PORT", "DISK_USAGE_START", "DISK_USAGE_LIMIT", "DISK_USAGE_CRITICAL",
+        "RETENTION_FLOOR_SECONDS", "RETENTION_MAX_SECONDS",
+        "SGLANG_TIMEOUT_SECONDS", "SGLANG_MAX_ATTEMPTS",
+        "ZONOS3_URL", "ZONOS3_TIMEOUT_SECONDS", "ZONOS3_CONCURRENCY", "ZONOS3_MAX_ATTEMPTS",
+        "MING_URL", "MING_TIMEOUT_SECONDS", "MING_CONCURRENCY",
+        "MING_POLL_INTERVAL_SECONDS", "MING_MAX_ATTEMPTS",
+    ):
         monkeypatch.delenv(name, raising=False)
 
     import env_config

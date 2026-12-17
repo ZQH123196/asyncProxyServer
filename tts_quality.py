@@ -71,9 +71,14 @@ def generate_with_quality_retry(
             if on_failure:
                 on_failure(attempt, None, exc)
             if attempt == max_retries:
-                raise RuntimeError(
+                failure = RuntimeError(
                     f"TTS 音频生成或质量校验连续 {max_retries} 次失败: {exc}"
-                ) from exc
+                )
+                # 保留适配层声明的稳定分类，供执行器写进任务表 error_code。
+                error_code = getattr(exc, "error_code", None)
+                if isinstance(error_code, str) and error_code:
+                    failure.error_code = error_code
+                raise failure from exc
             continue
 
         if quality.get("passed") is True:
