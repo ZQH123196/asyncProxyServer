@@ -23,7 +23,7 @@ import executor
 import task_store
 import ws_endpoint
 import ws_operations
-from tts_backends import build_backends
+from tts_backends import build_backend
 from tts_quality import assess_tts_audio_duration, generate_with_quality_retry
 
 # 落盘缓冲由 AsyncLineSink 统一控制：日志经有界队列交给后台线程攒批写。
@@ -154,8 +154,8 @@ AUDIO_DIR = SERVER_ENV.audio_dir
 SGLANG_URL = SERVER_ENV.sglang_url
 RETENTION = SERVER_ENV.retention
 MAX_CONCURRENT_TASKS = SERVER_ENV.max_concurrent_tasks
-_TTS_BACKENDS = build_backends(SERVER_ENV)
-"""三个后端（SGLANG 默认、ZONOS3、Ming）的客户端集合，按请求 model 路由。"""
+_TTS_BACKEND = build_backend(SERVER_ENV)
+"""上游透传客户端：原始请求体原样转发到 SGLANG_URL，不按 model 路由。"""
 """同时转发的任务上限。
 
 转发端不设 64 这类人工小上限：容量必须高于上游准入，排队才会发生在模型侧。
@@ -588,13 +588,11 @@ def _run_tts_task(task_id: str, raw_body: bytes) -> str:
     try:
         body_json = json.loads(raw_body)
         input_text = body_json.get("input", "")
-        model_name = body_json.get("model")
-        backend = _TTS_BACKENDS.for_model(model_name)
+        backend = _TTS_BACKEND
         log_event(
             "task_backend_selected",
             task_id=task_id,
             backend=backend.name,
-            model=model_name if isinstance(model_name, str) else "",
         )
 
         # 文本开跑即落盘：失败任务（质检不合格/请求异常）也要留文本供 debug

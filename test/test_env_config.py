@@ -119,93 +119,21 @@ class EnvConfigTests(unittest.TestCase):
         self.assertEqual(env.sglang_url, "http://localhost:8000/v1/audio/speech")
         self.assertEqual(env.sglang_timeout_seconds, 3600)
         self.assertEqual(env.sglang_max_attempts, 3)
-        self.assertEqual(env.win_ai_url, "http://127.0.0.1:8101")
-        self.assertEqual(env.zonos3_timeout_seconds, 1800)
-        self.assertEqual(env.zonos3_concurrency, 1)
-        self.assertEqual(env.zonos3_max_attempts, 1)
-        self.assertEqual(env.ming_timeout_seconds, 600)
-        self.assertEqual(env.ming_concurrency, 1)
-        self.assertEqual(env.ming_poll_interval_seconds, 1.0)
-        self.assertEqual(env.ming_max_attempts, 1)
-        self.assertFalse(hasattr(env, "zonos3_url"))
-        self.assertFalse(hasattr(env, "ming_url"))
         self.assertTrue(Path(env.audio_dir).is_dir())
 
-    def test_local_backend_settings_are_configurable(self):
-        # Act
+    def test_legacy_local_backend_env_vars_are_ignored(self):
+        # 旧 .env 可能仍带 WIN_AI_URL / ZONOS3_* / MING_*；透传改造后不再读取也不校验。
         env = self._load(
-            WIN_AI_URL="http://127.0.0.1:8101/",
-            ZONOS3_TIMEOUT_SECONDS="900",
-            ZONOS3_CONCURRENCY="2",
-            ZONOS3_MAX_ATTEMPTS="2",
-            MING_TIMEOUT_SECONDS="120",
-            MING_CONCURRENCY="3",
-            MING_POLL_INTERVAL_SECONDS="0.25",
-            MING_MAX_ATTEMPTS="4",
+            WIN_AI_URL="not-a-url",
+            MING_URL="not-a-url",
+            ZONOS3_CONCURRENCY="0",
+            MING_TIMEOUT_SECONDS="-1",
         )
 
-        # Assert
-        self.assertEqual(env.win_ai_url, "http://127.0.0.1:8101")
-        self.assertEqual(env.zonos3_timeout_seconds, 900)
-        self.assertEqual(env.zonos3_concurrency, 2)
-        self.assertEqual(env.zonos3_max_attempts, 2)
-        self.assertEqual(env.ming_timeout_seconds, 120)
-        self.assertEqual(env.ming_concurrency, 3)
-        self.assertEqual(env.ming_poll_interval_seconds, 0.25)
-        self.assertEqual(env.ming_max_attempts, 4)
-
-    def test_legacy_ming_url_is_used_when_win_ai_url_is_absent(self):
-        env = self._load(MING_URL="http://127.0.0.1:8101/")
-
-        self.assertEqual(env.win_ai_url, "http://127.0.0.1:8101")
-
-    def test_conflicting_win_ai_url_and_legacy_ming_url_reject_startup(self):
-        with self.assertRaises(StartupConfigError) as ctx:
-            self._load(
-                WIN_AI_URL="http://127.0.0.1:8101",
-                MING_URL="http://127.0.0.1:8102",
-            )
-
-        joined = "；".join(ctx.exception.problems)
-        self.assertIn("WIN_AI_URL", joined)
-        self.assertIn("MING_URL", joined)
-
-    def test_deprecated_zonos3_url_is_ignored(self):
-        # 旧 .env 仍可能带 ZONOS3_URL；已废弃，不参与路由也不参与校验。
-        env = self._load(ZONOS3_URL="not-a-url")
-
-        self.assertEqual(env.win_ai_url, "http://127.0.0.1:8101")
-
-    def test_invalid_local_backend_settings_reject_startup_all_at_once(self):
-        # Arrange：一次写错多个新配置，校验必须全部报出
-        with self.assertRaises(StartupConfigError) as ctx:
-            self._load(
-                WIN_AI_URL="not-a-url",
-                ZONOS3_CONCURRENCY="0",
-                MING_POLL_INTERVAL_SECONDS="0",
-                MING_TIMEOUT_SECONDS="-1",
-            )
-
-        # Assert
-        joined = "；".join(ctx.exception.problems)
-        for name in ("WIN_AI_URL", "ZONOS3_CONCURRENCY", "MING_POLL_INTERVAL_SECONDS", "MING_TIMEOUT_SECONDS"):
-            self.assertIn(name, joined)
-
-    def test_non_finite_poll_interval_rejects_startup(self):
-        for raw in ("nan", "inf", "-inf"):
-            with self.subTest(raw=raw):
-                with self.assertRaises(StartupConfigError) as ctx:
-                    self._load(MING_POLL_INTERVAL_SECONDS=raw)
-                self.assertIn("MING_POLL_INTERVAL_SECONDS", "；".join(ctx.exception.problems))
-
-    def test_backend_url_must_be_service_root_without_endpoint_path(self):
-        for variable in ("WIN_AI_URL", "MING_URL"):
-            with self.subTest(variable=variable):
-                for name in ENV_VARS:
-                    os.environ.pop(name, None)
-                with self.assertRaises(StartupConfigError) as ctx:
-                    self._load(**{variable: "http://127.0.0.1:8101/v1/jobs"})
-                self.assertIn(variable, "；".join(ctx.exception.problems))
+        self.assertEqual(env.sglang_url, "http://localhost:8000/v1/audio/speech")
+        self.assertFalse(hasattr(env, "win_ai_url"))
+        self.assertFalse(hasattr(env, "zonos3_timeout_seconds"))
+        self.assertFalse(hasattr(env, "ming_timeout_seconds"))
 
     def test_default_retention_policy_turns_usage_into_keep_time(self):
         # 80% 以下不删；85% 是区间中点；90% 起钉在下限 5 分钟。
