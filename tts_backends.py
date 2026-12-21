@@ -15,18 +15,35 @@ from typing import Any
 
 import requests
 from requests.adapters import HTTPAdapter
+from requests.cookies import RequestsCookieJar
 
 _EXCERPT_LIMIT = 500
 DEFAULT_POOL_CONNECTIONS = 32
 DEFAULT_POOL_MAXSIZE = 1024
 
 
+class _NoCookieJar(RequestsCookieJar):
+    """丢弃一切 Cookie：共享 Session 不保存上游 Set-Cookie。
+
+    `requests.Session` 在每次响应后把 Set-Cookie 写进 `self.cookies`；多线程共用同一
+    Session 时该 CookieJar 是可变共享状态，会造成写入竞争并把 A 请求的 Cookie 串到 B 请求。
+    上游 SGLang 不需要 Cookie，故显式忽略提取与写入，使共享 Session 保持无状态。
+    """
+
+    def extract_cookies(self, response, request):
+        return None
+
+    def set_cookie(self, cookie, *args, **kwargs):
+        return None
+
+
 def build_pooled_session(
     pool_maxsize: int = DEFAULT_POOL_MAXSIZE,
     pool_connections: int = DEFAULT_POOL_CONNECTIONS,
 ) -> requests.Session:
-    """构造挂载大连接池 HTTPAdapter 的共享 Session，复用上游 keep-alive 连接。"""
+    """构造挂载大连接池 HTTPAdapter 的无状态共享 Session，复用上游 keep-alive 连接。"""
     session = requests.Session()
+    session.cookies = _NoCookieJar()
     adapter = HTTPAdapter(
         pool_connections=pool_connections,
         pool_maxsize=pool_maxsize,

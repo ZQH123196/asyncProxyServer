@@ -1,11 +1,14 @@
 """上游透传单测：原始请求体原样转发，错误映射保持不变。"""
 
+import http.client
 from types import SimpleNamespace
 
 import pytest
 import requests
+from requests.adapters import BaseAdapter
+from requests.models import Response
 
-from tts_backends import SglangBackend, TtsBackendError, build_backend
+from tts_backends import SglangBackend, TtsBackendError, build_backend, build_pooled_session
 
 WAV_BYTES = b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 24
 
@@ -117,3 +120,43 @@ def test_build_backend_scales_session_pool_maxsize_above_default():
     adapter = backend.http.get_adapter("http://127.0.0.1:8000")
     assert adapter._pool_connections == 32
     assert adapter._pool_maxsize == 2048
+
+
+def test_pooled_session_ignores_upstream_set_cookie_and_stays_stateless():
+    """上游返回 Set-Cookie 时不写入共享 Session，后续请求也不携带 Cookie。"""
+
+    class FakeRaw:
+        def __init__(self):
+            self._original_response = SimpleNamespace(msg=http.client.HTTPMessage())
+            self._original_response.msg["Set-Cookie"] = "sid=leaked; Path=/"
+
+    class FakeAdapter(BaseAdapter):
+        def __init__(self):
+            self.requests = []
+
+        def send(self, request, **kwargs):
+            self.requests.append(request)
+            response = Response()
+            response.status_code = 200
+            response.headers["Set-Cookie"] = "sid=leaked; Path=/"
+            response.raw = FakeRaw()
+            response._content = b"ok"
+            response._content_consumed = True
+            response.request = request
+            response.url = request.url
+            return response
+
+        def close(self):
+            pass
+
+    session = build_pooled_session()
+    adapter = FakeAdapter()
+    session.mount("http://", adapter)
+
+    first = session.post("http://upstream.test/v1/audio/speech", data=b"{}")
+    second = session.post("http://upstream.test/v1/audio/speech", data=b"{}")
+
+    assert first.status_code == second.status_code == 200
+    assert len(session.cookies) == 0
+    assert "Cookie" not in second.request.headers
+    assert adapter.requests[1].headers.get("Cookie") is None
