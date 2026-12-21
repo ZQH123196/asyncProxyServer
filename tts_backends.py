@@ -14,8 +14,26 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import requests
+from requests.adapters import HTTPAdapter
 
 _EXCERPT_LIMIT = 500
+DEFAULT_POOL_CONNECTIONS = 32
+DEFAULT_POOL_MAXSIZE = 1024
+
+
+def build_pooled_session(
+    pool_maxsize: int = DEFAULT_POOL_MAXSIZE,
+    pool_connections: int = DEFAULT_POOL_CONNECTIONS,
+) -> requests.Session:
+    """构造挂载大连接池 HTTPAdapter 的共享 Session，复用上游 keep-alive 连接。"""
+    session = requests.Session()
+    adapter = HTTPAdapter(
+        pool_connections=pool_connections,
+        pool_maxsize=pool_maxsize,
+    )
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
 
 
 class TtsBackendError(RuntimeError):
@@ -51,7 +69,7 @@ class SglangBackend:
     timeout_seconds: int
     max_attempts: int
     name: str = field(default="sglang", init=False)
-    http: Any = field(default=requests, repr=False, compare=False)
+    http: Any = field(default_factory=build_pooled_session, repr=False, compare=False)
 
     def generate(self, body_json: dict[str, Any], raw_body: bytes) -> bytes:
         try:
@@ -75,9 +93,12 @@ class SglangBackend:
 
 
 def build_backend(env: Any) -> SglangBackend:
-    """由 ServerEnv 构造透传后端。"""
+    """由 ServerEnv 构造透传后端，连接池上限对齐并发上限。"""
+    raw_pool_size = getattr(env, "max_concurrent_tasks", DEFAULT_POOL_MAXSIZE)
+    pool_maxsize = max(DEFAULT_POOL_MAXSIZE, int(raw_pool_size))
     return SglangBackend(
         url=env.sglang_url,
         timeout_seconds=env.sglang_timeout_seconds,
         max_attempts=env.sglang_max_attempts,
+        http=build_pooled_session(pool_maxsize=pool_maxsize),
     )

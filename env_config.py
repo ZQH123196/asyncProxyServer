@@ -44,6 +44,14 @@ DEFAULT_MAX_CONCURRENT_TASKS = 1024
 
 必须高于上游准入容量，否则排队会发生在代理侧而不是模型侧。
 """
+DEFAULT_OPUS_COMPRESSION_LEVEL = 5
+"""libopus 压缩复杂度默认值（0–10）。5 在音质基本无损前提下显著低于 10 的 CPU 耗时。"""
+
+
+def default_encode_concurrency(cpu_count: int | None = None) -> int:
+    """按 CPU 核数计算默认 Opus 编码并发上限，兼容 os.cpu_count() 返回 None。"""
+    effective_cpus = os.cpu_count() if cpu_count is None else cpu_count
+    return max(4, min(12, (effective_cpus or 8) // 2))
 
 # opus 转码由外部 ffmpeg 的 libopus 编码器承担（不在 PyPI 依赖范畴）
 REQUIRED_FFMPEG_ENCODER = "libopus"
@@ -73,6 +81,8 @@ class ServerEnv:
     audio_dir: str
     retention: RetentionPolicy
     max_concurrent_tasks: int
+    encode_concurrency: int
+    opus_compression_level: int
 
     def describe(self) -> list[str]:
         return [
@@ -82,6 +92,8 @@ class ServerEnv:
             f"SGLANG_MAX_ATTEMPTS={self.sglang_max_attempts}",
             f"AUDIO_DIR={self.audio_dir}",
             f"MAX_CONCURRENT_TASKS={self.max_concurrent_tasks}",
+            f"ENCODE_CONCURRENCY={self.encode_concurrency}",
+            f"OPUS_COMPRESSION_LEVEL={self.opus_compression_level}",
             self.retention.describe(),
             f"Python={'.'.join(map(str, sys.version_info[:3]))}",
         ]
@@ -135,6 +147,20 @@ def _parse_positive_int(name: str, raw: str, problems: list[str]) -> int | None:
         return None
     if value < 1:
         problems.append(f"{name}={value} 必须大于 0")
+        return None
+    return value
+
+
+def _parse_int_range(
+    name: str, raw: str, minimum: int, maximum: int, problems: list[str]
+) -> int | None:
+    try:
+        value = int(raw)
+    except ValueError:
+        problems.append(f"{name}={raw!r} 不是整数")
+        return None
+    if not minimum <= value <= maximum:
+        problems.append(f"{name}={value} 不在 {minimum}–{maximum} 范围内")
         return None
     return value
 
@@ -285,6 +311,19 @@ def load_server_env() -> ServerEnv:
         _read("MAX_CONCURRENT_TASKS", str(DEFAULT_MAX_CONCURRENT_TASKS)),
         problems,
     )
+    resolved_default_encode_concurrency = default_encode_concurrency()
+    encode_concurrency = _parse_positive_int(
+        "ENCODE_CONCURRENCY",
+        _read("ENCODE_CONCURRENCY", str(resolved_default_encode_concurrency)),
+        problems,
+    )
+    opus_compression_level = _parse_int_range(
+        "OPUS_COMPRESSION_LEVEL",
+        _read("OPUS_COMPRESSION_LEVEL", str(DEFAULT_OPUS_COMPRESSION_LEVEL)),
+        0,
+        10,
+        problems,
+    )
     sglang_timeout = _parse_positive_int(
         "SGLANG_TIMEOUT_SECONDS",
         _read("SGLANG_TIMEOUT_SECONDS", str(DEFAULT_SGLANG_TIMEOUT_SECONDS)),
@@ -323,5 +362,15 @@ def load_server_env() -> ServerEnv:
             DEFAULT_MAX_CONCURRENT_TASKS
             if max_concurrent_tasks is None
             else max_concurrent_tasks
+        ),
+        encode_concurrency=(
+            resolved_default_encode_concurrency
+            if encode_concurrency is None
+            else encode_concurrency
+        ),
+        opus_compression_level=(
+            DEFAULT_OPUS_COMPRESSION_LEVEL
+            if opus_compression_level is None
+            else opus_compression_level
         ),
     )

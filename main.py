@@ -34,11 +34,8 @@ sys.stderr.reconfigure(encoding='utf-8', errors='replace', line_buffering=True)
 
 SNAPSHOT_INTERVAL = 30   # 运行中任务快照打印间隔：30秒
 IDLE_HEARTBEAT_INTERVAL = 5 * 60  # 待机心跳打印间隔：5分钟
-ENCODE_CONCURRENCY = max(1, os.cpu_count() // 10)  # opus 编码并发上限：CPU 密集，限为核数 1/10 向下取整（至少 1）
 MAX_RERUN_ROUNDS = 3     # 同一 task_id 因重复提交而接着跑的轮数上限：防调用方疯狂重试占住线程
 OPUS_SAMPLE_RATE = 48000  # opus 产物采样率：与仓库交付音轨一致，显式钉住，不靠 libopus 隐式行为
-
-_encode_semaphore = threading.Semaphore(ENCODE_CONCURRENCY)
 
 TASK_NOT_FOUND_RESULT = task_store.TASK_NOT_FOUND_RESULT
 """查询不到任务时的 result。原样取自应用层，保持对外响应不变。"""
@@ -154,6 +151,9 @@ AUDIO_DIR = SERVER_ENV.audio_dir
 SGLANG_URL = SERVER_ENV.sglang_url
 RETENTION = SERVER_ENV.retention
 MAX_CONCURRENT_TASKS = SERVER_ENV.max_concurrent_tasks
+ENCODE_CONCURRENCY = SERVER_ENV.encode_concurrency
+OPUS_COMPRESSION_LEVEL = SERVER_ENV.opus_compression_level
+_encode_semaphore = threading.Semaphore(ENCODE_CONCURRENCY)
 _TTS_BACKEND = build_backend(SERVER_ENV)
 """上游透传客户端：原始请求体原样转发到 SGLANG_URL，不按 model 路由。"""
 """同时转发的任务上限。
@@ -463,7 +463,7 @@ def _encode_opus(raw_wav_path: str, opus_path: str) -> None:
         "-b:a", "96k",
         "-application", "audio",
         "-vbr", "on",
-        "-compression_level", "10",
+        "-compression_level", str(OPUS_COMPRESSION_LEVEL),
         opus_path,
     ]
     proc = subprocess.run(ffmpeg_cmd, capture_output=True, timeout=300)

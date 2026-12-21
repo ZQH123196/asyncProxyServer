@@ -84,7 +84,7 @@ def test_failed_tts_task_reports_the_reason_without_raising(isolated_main, monke
     def upstream_down(*args, **kwargs):
         raise RuntimeError("上游 502")
 
-    monkeypatch.setattr(main.requests, "post", upstream_down)
+    monkeypatch.setattr(main._TTS_BACKEND.http, "post", upstream_down)
     body = b'{"input": "\xe4\xbd\xa0\xe5\xa5\xbd"}'
 
     async def scenario():

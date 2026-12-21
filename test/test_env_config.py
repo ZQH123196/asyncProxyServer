@@ -36,6 +36,9 @@ ENV_VARS = (
     "DISK_USAGE_CRITICAL",
     "RETENTION_FLOOR_SECONDS",
     "RETENTION_MAX_SECONDS",
+    "MAX_CONCURRENT_TASKS",
+    "ENCODE_CONCURRENCY",
+    "OPUS_COMPRESSION_LEVEL",
 )
 
 
@@ -44,7 +47,12 @@ class EnvConfigTests(unittest.TestCase):
 
     def setUp(self):
         self._saved_environ = dict(os.environ)
-        self.addCleanup(os.environ.update, self._saved_environ)
+
+        def _restore_environ():
+            os.environ.clear()
+            os.environ.update(self._saved_environ)
+
+        self.addCleanup(_restore_environ)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         for name in ENV_VARS:
@@ -158,6 +166,34 @@ class EnvConfigTests(unittest.TestCase):
         with self.assertRaises(StartupConfigError) as ctx:
             self._load(RETENTION_MAX_SECONDS="60")
         self.assertIn("RETENTION_MAX_SECONDS", "；".join(ctx.exception.problems))
+
+    def test_encode_concurrency_defaults_by_cpu_count_and_supports_override(self):
+        # Arrange & Act: 默认公式 max(4, min(12, (cpu_count or 8) // 2))
+        for cpu_count, expected in ((None, 4), (4, 4), (16, 8), (32, 12)):
+            with patch.object(env_config.os, "cpu_count", lambda c=cpu_count: c):
+                env = self._load()
+            self.assertEqual(env.encode_concurrency, expected)
+
+        # 环境变量可显式覆写
+        overridden = self._load(ENCODE_CONCURRENCY="6")
+        self.assertEqual(overridden.encode_concurrency, 6)
+
+    def test_invalid_encode_concurrency_rejects_startup(self):
+        for bad in ("0", "-2", "abc"):
+            with self.assertRaises(StartupConfigError) as ctx:
+                self._load(ENCODE_CONCURRENCY=bad)
+            self.assertIn("ENCODE_CONCURRENCY", "；".join(ctx.exception.problems))
+
+    def test_opus_compression_level_defaults_to_5_and_validates_range(self):
+        # 默认值为 5，边界值 0 与 10 均允许
+        self.assertEqual(self._load().opus_compression_level, 5)
+        self.assertEqual(self._load(OPUS_COMPRESSION_LEVEL="0").opus_compression_level, 0)
+        self.assertEqual(self._load(OPUS_COMPRESSION_LEVEL="10").opus_compression_level, 10)
+
+        for bad in ("-1", "11", "high"):
+            with self.assertRaises(StartupConfigError) as ctx:
+                self._load(OPUS_COMPRESSION_LEVEL=bad)
+            self.assertIn("OPUS_COMPRESSION_LEVEL", "；".join(ctx.exception.problems))
 
 
 class LockfileTests(unittest.TestCase):

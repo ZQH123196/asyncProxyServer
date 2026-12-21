@@ -96,3 +96,24 @@ def test_build_backend_uses_sglang_settings():
     assert backend.timeout_seconds == 120
     assert backend.max_attempts == 2
     assert backend.name == "sglang"
+    assert isinstance(backend.http, requests.Session)
+    for prefix in ("http://", "https://"):
+        adapter = backend.http.get_adapter(prefix + "127.0.0.1:8000")
+        assert adapter._pool_connections == 32
+        assert adapter._pool_maxsize == 1024
+
+
+def test_build_backend_scales_session_pool_maxsize_above_default():
+    env = SimpleNamespace(
+        sglang_url="http://127.0.0.1:8000/v1/audio/speech",
+        sglang_timeout_seconds=120,
+        sglang_max_attempts=2,
+        max_concurrent_tasks=2048,
+    )
+
+    backend = build_backend(env)
+
+    assert isinstance(backend.http, requests.Session)
+    adapter = backend.http.get_adapter("http://127.0.0.1:8000")
+    assert adapter._pool_connections == 32
+    assert adapter._pool_maxsize == 2048
