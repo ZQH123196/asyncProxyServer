@@ -39,6 +39,8 @@ DEFAULT_DISK_USAGE_LIMIT = 0.90
 DEFAULT_DISK_USAGE_CRITICAL = 0.95
 DEFAULT_RETENTION_FLOOR_SECONDS = 5 * 60
 DEFAULT_RETENTION_MAX_SECONDS = 30 * 60
+DEFAULT_SUCCESS_TTL_SECONDS = 60 * 60
+"""成功产物固定时间 TTL 兜底（秒）：超过即清理，不依赖磁盘压力。"""
 DEFAULT_MAX_CONCURRENT_TASKS = 1024
 """同时转发的任务上限默认值。
 
@@ -306,6 +308,11 @@ def load_server_env() -> ServerEnv:
         _read("RETENTION_MAX_SECONDS", str(DEFAULT_RETENTION_MAX_SECONDS)),
         problems,
     )
+    success_ttl_seconds = _parse_seconds(
+        "SUCCESS_TTL_SECONDS",
+        _read("SUCCESS_TTL_SECONDS", str(DEFAULT_SUCCESS_TTL_SECONDS)),
+        problems,
+    )
     max_concurrent_tasks = _parse_positive_int(
         "MAX_CONCURRENT_TASKS",
         _read("MAX_CONCURRENT_TASKS", str(DEFAULT_MAX_CONCURRENT_TASKS)),
@@ -340,6 +347,11 @@ def load_server_env() -> ServerEnv:
         critical=DEFAULT_DISK_USAGE_CRITICAL if critical is None else critical,
         floor_seconds=DEFAULT_RETENTION_FLOOR_SECONDS if floor_seconds is None else floor_seconds,
         max_seconds=DEFAULT_RETENTION_MAX_SECONDS if max_seconds is None else max_seconds,
+        success_ttl_seconds=(
+            DEFAULT_SUCCESS_TTL_SECONDS
+            if success_ttl_seconds is None
+            else success_ttl_seconds
+        ),
     )
     problems.extend(retention.validation_problems())
 

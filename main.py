@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, unquote
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
 from starlette.requests import ClientDisconnect
 from env_config import StartupConfigError, check_lockfile, load_server_env
 from log_sink import AsyncLineSink, format_event
@@ -408,7 +408,62 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="TTS 异步代理服务", lifespan=lifespan)
-app.mount("/download", StaticFiles(directory=AUDIO_DIR), name="audio")
+
+
+def _download_path(file_name: str) -> Path:
+    """下载请求的文件名 → 盘上路径。仅允许 `AUDIO_DIR` 下的 `.opus` 文件。
+
+    拒绝路径穿越、`.wav` 源素材与 `.txt` 请求文本：它们不是对外产物。
+    """
+    name = _sanitize_task_id(file_name)
+    if not name or name != file_name or name in (".", ".."):
+        raise ValueError("invalid artifact file name")
+    if not name.lower().endswith(".opus"):
+        raise ValueError("only .opus artifacts are downloadable")
+    return Path(AUDIO_DIR, name)
+
+
+@app.get("/download/{file_name}")
+def download_artifact(file_name: str):
+    """下载 `.opus` 产物；其余后缀与路径穿越一律 404。"""
+    try:
+        path = _download_path(file_name)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="only .opus artifacts are downloadable")
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="artifact not found")
+    return FileResponse(path, media_type="audio/opus", filename=path.name)
+
+
+@app.delete("/v1/audio/async/artifacts/{task_id}")
+def delete_artifacts(task_id: str):
+    """显式删除任务产物（`.opus` / `.wav` / `.txt`）。
+
+    幂等口径：删到至少一个文件返回 200 与删除清单；产物已不存在返回 404
+    （重复删除得到同样的 404，不产生副作用）；非法任务号返回 400。
+    """
+    name = _sanitize_task_id(task_id)
+    if not name or name != task_id or name in (".", ".."):
+        raise HTTPException(status_code=400, detail="invalid task_id")
+    deleted: list[str] = []
+    for ext in AUDIO_EXTS:
+        file_path = Path(AUDIO_DIR, f"{name}{ext}")
+        try:
+            os.remove(file_path)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            log_event("artifact_delete_error", task_id=name, file=str(file_path), error=str(e))
+            raise HTTPException(
+                status_code=500,
+                detail=f"failed to delete artifact {file_path.name}",
+            ) from e
+        deleted.append(file_path.name)
+    if not deleted:
+        log_event("artifact_delete_missing", task_id=name)
+        raise HTTPException(status_code=404, detail="artifact not found")
+    log_event("artifact_deleted", task_id=name, files=deleted)
+    return {"task_id": name, "deleted": deleted}
 
 
 
@@ -505,15 +560,12 @@ _TASKS_EXECUTOR = executor.Executor(_TASKS, hard_tts_work, on_failure=_log_task_
 """
 
 def _artifact_path(path: Path) -> Path:
-    """下载请求里的产物路径 → 盘上路径。只认 `AUDIO_DIR` 下的文件。
+    """下载请求里的产物路径 → 盘上路径。只认 `AUDIO_DIR` 下的 `.opus` 文件。
 
-    `ws_operations` 已把 URL 路径里的百分号编码解开。这里取最后一段，剥掉路径穿越，
-    再拼回 `AUDIO_DIR`，避免经 WS 读到目录外的东西。
+    `ws_operations` 已把 URL 路径里的百分号编码解开。这里拒绝路径穿越与非 `.opus`
+    后缀（`.wav` 源素材、`.txt` 文本），与 HTTP `/download` 同一套判据。
     """
-    name = _sanitize_task_id(path.name)
-    if not name:
-        raise ValueError("path is required and must be non-empty")
-    return Path(AUDIO_DIR, name)
+    return _download_path(path.name)
 
 
 def _ws_download_chunks(path: Path):

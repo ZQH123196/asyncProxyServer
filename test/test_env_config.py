@@ -36,6 +36,7 @@ ENV_VARS = (
     "DISK_USAGE_CRITICAL",
     "RETENTION_FLOOR_SECONDS",
     "RETENTION_MAX_SECONDS",
+    "SUCCESS_TTL_SECONDS",
     "MAX_CONCURRENT_TASKS",
     "ENCODE_CONCURRENCY",
     "OPUS_COMPRESSION_LEVEL",
@@ -144,12 +145,21 @@ class EnvConfigTests(unittest.TestCase):
         self.assertFalse(hasattr(env, "ming_timeout_seconds"))
 
     def test_default_retention_policy_turns_usage_into_keep_time(self):
-        # 80% 以下不删；85% 是区间中点；90% 起钉在下限 5 分钟。
+        # 80% 以下按固定 TTL 1 小时；85% 是区间中点；90% 起钉在下限 5 分钟。
         env = self._load()
 
-        self.assertIsNone(env.retention.success_retention_seconds(0.79))
+        self.assertEqual(env.retention.success_retention_seconds(0.79), 3600.0)
         self.assertAlmostEqual(env.retention.success_retention_seconds(0.85), 1050.0, places=3)
         self.assertEqual(env.retention.success_retention_seconds(0.93), 300.0)
+
+    def test_success_ttl_is_configurable_and_validated(self):
+        env = self._load(SUCCESS_TTL_SECONDS="7200")
+        self.assertEqual(env.retention.success_retention_seconds(0.5), 7200.0)
+
+        for bad in ("0", "-1", "1h"):
+            with self.assertRaises(StartupConfigError) as ctx:
+                self._load(SUCCESS_TTL_SECONDS=bad)
+            self.assertIn("SUCCESS_TTL_SECONDS", "；".join(ctx.exception.problems))
 
     def test_retention_thresholds_out_of_order_reject_startup(self):
         # 起压线高于上限线时，映射没有区间可言，必须启动期拦住。

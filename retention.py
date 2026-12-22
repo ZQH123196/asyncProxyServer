@@ -12,6 +12,9 @@
 `start` 是硬起点：一旦越过，超过 `max_seconds` 的产物立即进入删除候选。
 这是把用量拉回 `start` 的必要条件——否则用量停在 start 上方永不回落。
 
+成功产物另有固定时间 TTL 兜底（`SUCCESS_TTL_SECONDS`，默认 3600 秒）：
+无论磁盘用量高低，成功产物超过该 TTL 即进入删除候选；磁盘压力只会把保留时间压得更短。
+
 映射是可测的纯函数；磁盘探测与文件删除在调用方（main.py）。
 """
 
@@ -29,6 +32,7 @@ _ENV_NAMES = {
     "critical": "DISK_USAGE_CRITICAL",
     "floor_seconds": "RETENTION_FLOOR_SECONDS",
     "max_seconds": "RETENTION_MAX_SECONDS",
+    "success_ttl_seconds": "SUCCESS_TTL_SECONDS",
 }
 
 
@@ -44,6 +48,7 @@ class RetentionPolicy:
     critical: float
     floor_seconds: int
     max_seconds: int
+    success_ttl_seconds: int
 
     def validation_problems(self) -> list[str]:
         """返回全部非法项，供启动期一次性打印。合法时返回空列表。"""
@@ -76,16 +81,27 @@ class RetentionPolicy:
                 f"{_ENV_NAMES['max_seconds']}={self.max_seconds} 不能小于 "
                 f"{_ENV_NAMES['floor_seconds']}={self.floor_seconds}"
             )
+        if self.success_ttl_seconds <= 0:
+            problems.append(
+                f"{_ENV_NAMES['success_ttl_seconds']}={self.success_ttl_seconds} 必须为正整数秒"
+            )
         return problems
 
-    def success_retention_seconds(self, usage: float) -> float | None:
-        """成功产物在给定用量下保留多少秒。None 表示不按时间删。"""
+    def success_retention_seconds(self, usage: float) -> float:
+        """成功产物在给定用量下保留多少秒。
+
+        固定 TTL 是兜底上限：磁盘用量低时按它到期删除；磁盘压力下的
+        动态保留时间更短时取更短者。
+        """
+        ttl = float(self.success_ttl_seconds)
         if usage <= self.start:
-            return None
+            return ttl
         if usage >= self.limit:
-            return float(self.floor_seconds)
-        pressure = (usage - self.start) / (self.limit - self.start)
-        return self.max_seconds - pressure * (self.max_seconds - self.floor_seconds)
+            pressure = float(self.floor_seconds)
+        else:
+            ratio = (usage - self.start) / (self.limit - self.start)
+            pressure = self.max_seconds - ratio * (self.max_seconds - self.floor_seconds)
+        return min(ttl, pressure)
 
     def reclaim_target_bytes(self, total: int, used: int) -> int:
         """超过 `critical` 时要释放多少字节。未超过时返回 0。"""
@@ -98,22 +114,20 @@ class RetentionPolicy:
 
     def describe(self) -> str:
         return (
-            f"磁盘清理=用量≤{self.start:.0%} 不删成功产物；"
-            f"{self.start:.0%}–{self.limit:.0%} 保留 {self.max_seconds}→{self.floor_seconds} 秒；"
+            f"磁盘清理=用量≤{self.start:.0%} 成功产物保留到固定 TTL {self.success_ttl_seconds} 秒；"
+            f"{self.start:.0%}–{self.limit:.0%} 保留 {self.max_seconds}→{self.floor_seconds} 秒（不超过 TTL）；"
             f">{self.limit:.0%} 保留 {self.floor_seconds} 秒；"
             f">{self.critical:.0%} 强制回收到 {self.limit:.0%}"
         )
 
 
 def is_expired(
-    failed: bool, mtime: float, now: float, success_retention: float | None
+    failed: bool, mtime: float, now: float, success_retention: float
 ) -> bool:
     """产物是否已过保留期。
 
-    失败产物固定按 FAILED_RETENTION_SECONDS；成功产物按当前用量对应的保留时间，
-    None 表示不按时间删。
+    失败产物固定按 FAILED_RETENTION_SECONDS；成功产物按调用方给出的
+    实际保留秒数（固定 TTL 与磁盘压力保留时间的较小值）。
     """
     lifetime = FAILED_RETENTION_SECONDS if failed else success_retention
-    if lifetime is None:
-        return False
     return now - mtime > lifetime

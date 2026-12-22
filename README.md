@@ -4,7 +4,8 @@
 
 - 提交：`POST /v1/audio/async/speech?task_id=xxx`，立即返回 `pending`，任务进后台线程池。
 - 轮询：`GET /v1/audio/async/status/{task_id}`，或批量 `POST /v1/audio/async/status/batch`。
-- 下载：成功后 `result` 是 `/download/<task_id>.opus`。
+- 下载：成功后 `result` 是 `/download/<task_id>.opus`。`/download` 仅放行 `.opus` 产物；`.wav` 源素材与 `.txt` 文本返回 404（WS `download` 同样拒绝）。
+- 删除：`DELETE /v1/audio/async/artifacts/{task_id}` 显式删除该任务的 `.opus` / `.wav` / `.txt` 产物。删到文件返回 200 与 `{task_id, deleted}`；文件已不存在返回 404（重复删除同样 404，不产生副作用）；非法任务号（含路径穿越）返回 400。
 
 同一套操作另有 WebSocket 入口，见下文「WebSocket 入口」。
 
@@ -52,7 +53,7 @@ WS 入口挂在与 HTTP 同一个应用上，路径 `/ws`，共用同一个 host
 | `submit` | `meta.task_id` + 二进制体（请求体） | `{taskId, status}` |
 | `query` | `meta.task_id` | `{task_id, status, result, error}` |
 | `queryBatch` | 二进制体 `{"task_ids": [...]}`（任务号在体里，不在帧头） | `{results: [...]}` |
-| `download` | `meta.path`（URL 路径，如 `/download/xx.opus`；百分号编码由服务端解码） | 分块推送，最后一块 `end: true` |
+| `download` | `meta.path`（URL 路径，如 `/download/xx.opus`；仅 `.opus` 可下载；百分号编码由服务端解码） | 分块推送，最后一块 `end: true` |
 | `ping` | — | `{op: "pong"}` |
 
 请求头的形状：
@@ -100,8 +101,9 @@ WS 入口挂在与 HTTP 同一个应用上，路径 `/ws`，共用同一个 host
 | `DISK_USAGE_CRITICAL` | `0.95` | 强制回收线：超过后删到回落到 `DISK_USAGE_LIMIT` |
 | `RETENTION_FLOOR_SECONDS` | `300` | 保留时间下限（秒） |
 | `RETENTION_MAX_SECONDS` | `1800` | 保留时间上限（秒），在 `DISK_USAGE_START` 处生效 |
+| `SUCCESS_TTL_SECONDS` | `3600` | 成功产物固定时间 TTL 兜底（秒）：超过即清理，不依赖磁盘压力 |
 
-已用率按小数写（`0.9`，不是 `90`）。五个值在启动期校验，非法即拒绝启动。`SGLANG_URL` 形态、`SGLANG_TIMEOUT_SECONDS`、`SGLANG_MAX_ATTEMPTS`、`MAX_CONCURRENT_TASKS` 与 `PORT` 同样在启动期校验，非法即拒绝启动。旧版遗留的 `WIN_AI_URL` / `MING_*` / `ZONOS3_*` 环境变量不再读取也不校验。
+已用率按小数写（`0.9`，不是 `90`）。六个值在启动期校验，非法即拒绝启动。`SGLANG_URL` 形态、`SGLANG_TIMEOUT_SECONDS`、`SGLANG_MAX_ATTEMPTS`、`MAX_CONCURRENT_TASKS` 与 `PORT` 同样在启动期校验，非法即拒绝启动。旧版遗留的 `WIN_AI_URL` / `MING_*` / `ZONOS3_*` 环境变量不再读取也不校验。
 
 上游并发由全局 `MAX_CONCURRENT_TASKS` 与上游容量控制，不另设信号量；不改变同一 `task_id` 互斥重跑语义。上游 HTTP 超时映射为 `tts_upstream_timeout`，HTTP 错误与请求异常映射为 `tts_upstream_http_error`。
 
@@ -179,13 +181,13 @@ uv run pytest -q
 重启后查询任何任务号都返回 `failed`（`result=Task not found`），不会按旧请求体重派。
 同 `task_id` 重复提交把任务重置为 `pending` 并重新派发，旧结果被清掉。
 
-清理策略由磁盘用量驱动，每 60 秒巡检一次。用量取 `AUDIO_DIR` 所在文件系统的**整体**已用率。
+清理策略由磁盘用量与固定 TTL 共同驱动，每 60 秒巡检一次。用量取 `AUDIO_DIR` 所在文件系统的**整体**已用率。
 
 | 已用率 | 成功产物保留 | 失败产物保留 |
 |---|---|---|
-| ≤ 80% | 不按时间删，一直留着 | 3 天 |
-| 80%–90% | 从 30 分钟线性降到 5 分钟 | 3 天 |
-| > 90% | 5 分钟 | 3 天 |
+| ≤ 80% | 固定 TTL（默认 1 小时） | 3 天 |
+| 80%–90% | min（固定 TTL，从 30 分钟线性降到 5 分钟） | 3 天 |
+| > 90% | min（固定 TTL，5 分钟） | 3 天 |
 | > 95% | 强制回收，删到回落到 90% | 同样被强制回收，且先于成功产物被删 |
 
 两条硬约束：
@@ -194,6 +196,7 @@ uv run pytest -q
 2. 强制回收无视保留时间，按「失败优先、同类最旧优先」删。删不够目标量时记 `shortfall_bytes`，不假装成功。
 
 80% 是硬起点：越过它，超过 30 分钟的产物立即进入删除候选。否则用量会停在 80% 上方不回落。
+成功产物另有固定时间 TTL 兜底（`SUCCESS_TTL_SECONDS`，默认 3600 秒）：磁盘有余量时到期同样清理。
 
 ## 同一 task_id 的执行互斥
 
