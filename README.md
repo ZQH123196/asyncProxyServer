@@ -17,6 +17,13 @@
 - 单段文本，不切段、不改写 `references` 或 `language`；分段由调用方负责。
 - 上游只认一个地址：`SGLANG_URL`；本地开发替代服务也需提供与该端点一致的协议与端口。
 
+### 质量校验与可选时长上限
+
+- 请求体可选字段 `quality_ceiling_sec`（正数，单位秒）只供本服务质量校验使用，不转发上游：带该字段时，本服务在调用上游前把它从 JSON 移除并重建请求体；未带该字段时仍按原始字节原样透传。
+- 若音频时长 ≥ `quality_ceiling_sec` 的 95%，质检判定失败并归类为 `ceiling_reached`，诊断写“达到上限/未自然收尾”（附实测时长与上限值），不会报成“拉伸”。未到上限或未带该字段时，继续按挤碎/拉伸的每字（词）阈值判断。
+- 时长校验分母计入所有可发音内容：汉字/假名/韩文与拉丁字母沿用原口径，阿拉伯数字串按口语读音单元估计（中文按数词读法音节，英文按读法词数），含大量数字的面板段不再因漏算被判拉伸。
+- 重试耗尽后失败原因仍保留原诊断文本；若最后一次失败为质检结果，`error_code` 按原因分类为 `tts_audio_quality_ceiling_reached`、`tts_audio_quality_stretch` 或 `tts_audio_quality_crush`。上游异常自带的 `error_code` 仍优先保留。
+
 ## 安装与启动（生产唯一入口）
 
 **本项目只有两个脚本会被生产运行：`start_asyncProxyServer.sh` 与它内部调用的 `uv sync`。
@@ -235,7 +242,7 @@ asyncProxyServer/
 ├── env_config.py              配置与依赖锁检查
 ├── log_sink.py                日志折行渲染 + 有界队列批量落盘
 ├── retention.py               磁盘用量 → 保留时间映射（纯函数）
-├── tts_quality.py             时长挤碎 / 拉伸检测
+├── tts_quality.py             时长挤碎 / 拉伸检测与上限分类
 ├── tts_backends.py            原始请求体透传 SGLANG_URL 的适配层
 ├── conftest.py                让 test/ 下的测试能导入项目根模块
 ├── start_asyncProxyServer.sh  生产唯一入口：装依赖 + pm2 启动
@@ -252,6 +259,7 @@ asyncProxyServer/
     ├── test_task_mutex.py
     ├── test_task_store.py     任务字典：提交幂等、查询、并发安全
     ├── test_tts_quality.py
+    ├── test_tts_quality_fixtures.py 真实样本口径与上限分类回归
     ├── test_tts_backends.py   透传请求与错误映射单测（全 mock）
     ├── test_backend_routing.py 不按 model 路由、重试次数与错误码单测
     ├── __init__.py

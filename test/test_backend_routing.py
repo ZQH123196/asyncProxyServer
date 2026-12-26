@@ -20,6 +20,16 @@ def _tiny_wav() -> bytes:
     return buffer.getvalue()
 
 
+def _wav_of_seconds(seconds: float, sample_rate: int = 16000) -> bytes:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as stream:
+        stream.setnchannels(1)
+        stream.setsampwidth(2)
+        stream.setframerate(sample_rate)
+        stream.writeframes(b"\x00\x00" * int(seconds * sample_rate))
+    return buffer.getvalue()
+
+
 class RecordingBackend:
     def __init__(self, name: str = "sglang", *, wav_bytes: bytes = b"", max_attempts: int = 1, error: Exception | None = None):
         self.name = name
@@ -110,3 +120,106 @@ def test_backend_error_code_reaches_task_record(isolated_main, monkeypatch):
 
     assert record.status == "failed"
     assert record.error_code == "tts_upstream_timeout"
+
+
+def test_run_tts_task_strips_quality_ceiling_sec_before_upstream(isolated_main, monkeypatch):
+    main = isolated_main
+    wav_bytes = _tiny_wav()
+
+    def fake_encode(wav_path, opus_path):
+        with open(opus_path, "wb") as stream:
+            stream.write(b"OggS-fake-opus")
+
+    monkeypatch.setattr(main, "_encode_opus", fake_encode)
+    backend = RecordingBackend(wav_bytes=wav_bytes)
+    monkeypatch.setattr(main, "_TTS_BACKEND", backend)
+    quality_calls: list[tuple[str, float | None]] = []
+
+    def fake_validate(wav_path, text, ceiling_sec=None):
+        quality_calls.append((text, ceiling_sec))
+        return {"passed": True, "diag": "正常", "reason": "normal"}
+
+    monkeypatch.setattr(main, "_validate_tts_audio_quality", fake_validate)
+
+    body = {
+        "model": "MOSS-TTS-v1.5",
+        "input": "力量167，敏捷120",
+        "language": "Chinese",
+        "max_new_tokens": 751,
+        "quality_ceiling_sec": 60.08,
+    }
+    raw_body = json.dumps(body, ensure_ascii=False).encode()
+    result = main._run_tts_task("t-ceiling-field", raw_body)
+
+    assert result == "/download/t-ceiling-field.opus"
+    passed_body, passed_raw = backend.calls[-1]
+    expected = {key: value for key, value in body.items() if key != "quality_ceiling_sec"}
+    assert passed_body == expected
+    assert "quality_ceiling_sec" not in passed_body
+    assert json.loads(passed_raw) == expected
+    assert b"quality_ceiling_sec" not in passed_raw
+    assert "力量167，敏捷120".encode("utf-8") in passed_raw
+    assert quality_calls == [("力量167，敏捷120", 60.08)]
+
+
+def test_quality_failure_error_code_reaches_task_record(isolated_main, monkeypatch):
+    main = isolated_main
+    backend = RecordingBackend(wav_bytes=_tiny_wav(), max_attempts=1)
+    monkeypatch.setattr(main, "_TTS_BACKEND", backend)
+    monkeypatch.setattr(
+        main,
+        "_validate_tts_audio_quality",
+        lambda wav_path, text, ceiling_sec=None: {
+            "passed": False,
+            "diag": "达到上限/未自然收尾",
+            "reason": "ceiling_reached",
+        },
+    )
+
+    async def scenario():
+        await main._TASKS_EXECUTOR.submit(
+            "t-quality-ceiling",
+            json.dumps(
+                {
+                    "model": "MOSS-TTS-v1.5",
+                    "input": "你好",
+                    "language": "Chinese",
+                    "quality_ceiling_sec": 60.08,
+                }
+            ).encode(),
+        )
+        return await main._TASKS_EXECUTOR.wait("t-quality-ceiling")
+
+    record = asyncio.run(scenario())
+
+    assert record.status == "failed"
+    assert record.error_code == "tts_audio_quality_ceiling_reached"
+    assert "达到上限" in record.error
+
+
+def test_validate_tts_audio_quality_short_bypass_and_ceiling(isolated_main, tmp_path):
+    main = isolated_main
+    short_wav = tmp_path / "short.wav"
+    short_wav.write_bytes(_wav_of_seconds(2.0))
+
+    short_result = main._validate_tts_audio_quality(
+        str(short_wav), "啊" * 4, ceiling_sec=1.0
+    )
+    assert short_result["passed"] is True
+    assert short_result["reason"] == "normal"
+    assert "短音频" in short_result["diag"]
+
+    long_wav = tmp_path / "long.wav"
+    long_wav.write_bytes(_wav_of_seconds(4.0))
+
+    stretched = main._validate_tts_audio_quality(str(long_wav), "啊" * 4)
+    assert stretched["passed"] is False
+    assert stretched["reason"] == "stretch"
+
+    ceiling = main._validate_tts_audio_quality(
+        str(long_wav), "啊" * 4, ceiling_sec=4.0
+    )
+    assert ceiling["passed"] is False
+    assert ceiling["reason"] == "ceiling_reached"
+    assert "达到上限" in ceiling["diag"]
+    assert "拉伸" not in ceiling["diag"]

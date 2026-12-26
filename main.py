@@ -24,7 +24,11 @@ import task_store
 import ws_endpoint
 import ws_operations
 from tts_backends import build_backend
-from tts_quality import assess_tts_audio_duration, generate_with_quality_retry
+from tts_quality import (
+    assess_tts_audio_duration,
+    coerce_ceiling_sec,
+    generate_with_quality_retry,
+)
 
 # 落盘缓冲由 AsyncLineSink 统一控制：日志经有界队列交给后台线程攒批写。
 # 这里只保留编码设置；不设 line_buffering，否则每行一次 write 的系统调用开销
@@ -488,14 +492,22 @@ def batch_check_status(body: dict):
     return {"results": _query_tasks(task_ids)}
 
 
-def _validate_tts_audio_quality(wav_path: str, text: str) -> dict:
+def _validate_tts_audio_quality(
+    wav_path: str,
+    text: str,
+    ceiling_sec: float | None = None,
+) -> dict:
     """读取 WAV 时长并执行挤碎/拉伸检测；≤3s 的短音频直接放行。"""
     import soundfile as sf
 
     duration = sf.info(wav_path).duration
     if duration <= 3:
-        return {"passed": True, "diag": f"正常 | 短音频≤3s免于挤碎/拉伸检测 | 时长={duration:.2f}s"}
-    return assess_tts_audio_duration(duration, text)
+        return {
+            "passed": True,
+            "diag": f"正常 | 短音频≤3s免于挤碎/拉伸检测 | 时长={duration:.2f}s",
+            "reason": "normal",
+        }
+    return assess_tts_audio_duration(duration, text, ceiling_sec=ceiling_sec)
 
 
 def _encode_opus(raw_wav_path: str, opus_path: str) -> None:
@@ -640,12 +652,27 @@ def _run_tts_task(task_id: str, raw_body: bytes) -> str:
     try:
         body_json = json.loads(raw_body)
         input_text = body_json.get("input", "")
+        ceiling_sec = coerce_ceiling_sec(body_json.get("quality_ceiling_sec"))
         backend = _TTS_BACKEND
         log_event(
             "task_backend_selected",
             task_id=task_id,
             backend=backend.name,
         )
+
+        # quality_ceiling_sec 是调用方与本服务之间的质检元数据，不转发上游。
+        # 未带该字段时保持原始字节透传；带字段时安全重建不含它的请求体。
+        upstream_body_json = body_json
+        upstream_raw_body = raw_body
+        if "quality_ceiling_sec" in body_json:
+            upstream_body_json = {
+                key: value
+                for key, value in body_json.items()
+                if key != "quality_ceiling_sec"
+            }
+            upstream_raw_body = json.dumps(
+                upstream_body_json, ensure_ascii=False
+            ).encode("utf-8")
 
         # 文本开跑即落盘：失败任务（质检不合格/请求异常）也要留文本供 debug
         with open(os.path.join(AUDIO_DIR, f"{task_id}.txt"), "w", encoding="utf-8") as f:
@@ -655,12 +682,14 @@ def _run_tts_task(task_id: str, raw_body: bytes) -> str:
         wav_path = os.path.join(AUDIO_DIR, wav_name)
 
         def generate_audio() -> bytes:
-            return backend.generate(body_json, raw_body)
+            return backend.generate(upstream_body_json, upstream_raw_body)
 
         def validate_audio(audio_content: bytes) -> dict:
             with open(wav_path, "wb") as f:
                 f.write(audio_content)
-            return _validate_tts_audio_quality(wav_path, input_text)
+            return _validate_tts_audio_quality(
+                wav_path, input_text, ceiling_sec=ceiling_sec
+            )
 
         def on_quality_failure(attempt: int, quality: dict | None, error: Exception | None) -> None:
             if error is not None:

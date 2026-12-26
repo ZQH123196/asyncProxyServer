@@ -88,3 +88,67 @@ def test_retry_exhaustion_preserves_backend_error_code():
         generate_with_quality_retry(generate_audio, validate_audio, max_retries=1)
 
     assert ctx.value.error_code == "tts_upstream_timeout"
+
+
+def test_retry_exhaustion_classifies_ceiling_reached_quality_failure():
+    def generate_audio():
+        return b"audio"
+
+    def validate_audio(_audio):
+        return {
+            "passed": False,
+            "diag": "达到上限/未自然收尾 | 时长=60.08s 达到或超过上限的95%（上限=60.08s）",
+            "reason": "ceiling_reached",
+        }
+
+    with pytest.raises(RuntimeError) as ctx:
+        generate_with_quality_retry(generate_audio, validate_audio, max_retries=2)
+
+    assert "连续 2 次不合格" in str(ctx.value)
+    assert "达到上限" in str(ctx.value)
+    assert ctx.value.error_code == "tts_audio_quality_ceiling_reached"
+
+
+def test_retry_exhaustion_classifies_stretch_quality_failure():
+    def generate_audio():
+        return b"audio"
+
+    def validate_audio(_audio):
+        return {"passed": False, "diag": "拉伸", "reason": "stretch"}
+
+    with pytest.raises(RuntimeError) as ctx:
+        generate_with_quality_retry(generate_audio, validate_audio, max_retries=1)
+
+    assert ctx.value.error_code == "tts_audio_quality_stretch"
+
+
+def test_retry_exhaustion_classifies_crush_quality_failure():
+    def generate_audio():
+        return b"audio"
+
+    def validate_audio(_audio):
+        return {"passed": False, "diag": "挤碎", "reason": "crush"}
+
+    with pytest.raises(RuntimeError) as ctx:
+        generate_with_quality_retry(generate_audio, validate_audio, max_retries=1)
+
+    assert ctx.value.error_code == "tts_audio_quality_crush"
+
+
+def test_retry_exhaustion_uses_last_quality_reason_for_error_code():
+    results = iter([
+        {"passed": False, "diag": "拉伸", "reason": "stretch"},
+        {"passed": False, "diag": "达到上限", "reason": "ceiling_reached"},
+    ])
+
+    def generate_audio():
+        return b"audio"
+
+    def validate_audio(_audio):
+        return next(results)
+
+    with pytest.raises(RuntimeError) as ctx:
+        generate_with_quality_retry(generate_audio, validate_audio, max_retries=2)
+
+    assert ctx.value.error_code == "tts_audio_quality_ceiling_reached"
+    assert "达到上限" in str(ctx.value)

@@ -1,3 +1,4 @@
+import math
 import re
 from collections.abc import Callable
 
@@ -5,34 +6,180 @@ from collections.abc import Callable
 QualityResult = dict[str, object]
 FailureCallback = Callable[[int, QualityResult | None, Exception | None], None]
 
+_CJK_SYLLABIC_RE = re.compile(
+    r'[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff'
+    r'\u3040-\u309f\u30a0-\u30ff'
+    r'\uac00-\ud7af\u3130-\u318f]'
+)
+_ALPHA_RE = re.compile(r'[^\W\d_]', re.UNICODE)
+_WORD_RE = re.compile(r"[^\W\d_]+(?:[-'][^\W\d_]+)*", re.UNICODE)
+_NUMBER_RE = re.compile(r'\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?')
 
-def assess_tts_audio_duration(duration_sec: float, text: str) -> QualityResult:
+_CN_DIGITS = "零一二三四五六七八九"
+_CN_UNITS4 = ("", "十", "百", "千")
+_CN_BIG_UNITS = ("", "万", "亿")
+
+_QUALITY_ERROR_CODES = {
+    "ceiling_reached": "tts_audio_quality_ceiling_reached",
+    "stretch": "tts_audio_quality_stretch",
+    "crush": "tts_audio_quality_crush",
+}
+
+
+def coerce_ceiling_sec(value: object) -> float | None:
+    """只接受有限正数作为时长上限；其余输入按未提供处理。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    ceiling = float(value)
+    if not math.isfinite(ceiling) or ceiling <= 0:
+        return None
+    return ceiling
+
+
+def _chinese_int_syllables(number_digits: str) -> int:
+    """估计一个阿拉伯整数按中文口语读出的音节数。"""
+    stripped = number_digits.lstrip("0")
+    if not stripped:
+        return len(number_digits)
+    # 前导零的长编号按逐位读；超长数字串同样逐位读，避免构造巨大数词。
+    if len(stripped) != len(number_digits) or len(stripped) > 9:
+        return len(number_digits)
+
+    groups: list[str] = []
+    remaining = stripped
+    while remaining:
+        groups.append(remaining[-4:])
+        remaining = remaining[:-4]
+
+    syllables = 0
+    written = False
+    need_zero = False
+    for group_index in range(len(groups) - 1, -1, -1):
+        group = groups[group_index]
+        if int(group) == 0:
+            if written:
+                need_zero = True
+            continue
+        if written and (need_zero or len(group) < 4 or group[0] == "0"):
+            syllables += 1  # 零
+        need_zero = False
+
+        section: list[str] = []
+        pending_zero = False
+        for index, char in enumerate(group):
+            digit = int(char)
+            place = len(group) - 1 - index
+            if digit == 0:
+                if section:
+                    pending_zero = True
+                continue
+            if pending_zero:
+                section.append("零")
+                pending_zero = False
+            if place == 1 and digit == 1 and not written and not section:
+                section.append("十")
+            else:
+                section.append(_CN_DIGITS[digit] + _CN_UNITS4[place])
+        syllables += sum(len(part) for part in section)
+        written = True
+        if group_index > 0:
+            syllables += 1  # 万 / 亿
+    return syllables
+
+
+def _english_under100_units(number: int) -> int:
+    if number < 20:
+        return 1
+    return 1 if number % 10 == 0 else 2
+
+
+def _english_int_units(number_digits: str) -> int:
+    """估计阿拉伯整数按英文口语读出的词数。"""
+    stripped = number_digits.lstrip("0")
+    if not stripped:
+        return len(number_digits)
+    if len(stripped) != len(number_digits) or len(stripped) > 9:
+        return len(number_digits)
+    number = int(stripped)
+    if number < 100:
+        return _english_under100_units(number)
+    if number < 1000:
+        remainder = number % 100
+        return 2 if remainder == 0 else 2 + _english_under100_units(remainder)
+    if number < 1_000_000:
+        words = _english_int_units(str(number // 1000)) + 1  # thousand
+        remainder = number % 1000
+        return words if remainder == 0 else words + _english_int_units(str(remainder))
+    words = _english_int_units(str(number // 1_000_000)) + 1  # million
+    remainder = number % 1_000_000
+    return words if remainder == 0 else words + _english_int_units(str(remainder))
+
+
+def _numeric_units(text: str, *, cjk_style: bool) -> int:
+    total = 0
+    for match in _NUMBER_RE.finditer(text):
+        token = match.group().replace(",", "")
+        if "." in token:
+            integer_part, fraction_part = token.split(".", 1)
+            total += 1  # 点 / point
+            total += len(fraction_part)
+            total += (
+                _chinese_int_syllables(integer_part)
+                if cjk_style
+                else _english_int_units(integer_part)
+            )
+        else:
+            total += (
+                _chinese_int_syllables(token)
+                if cjk_style
+                else _english_int_units(token)
+            )
+    return total
+
+
+def assess_tts_audio_duration(
+    duration_sec: float,
+    text: str,
+    ceiling_sec: float | None = None,
+) -> QualityResult:
     """Check whether average TTS duration per written unit is plausible."""
-    syllabic_chars = len(re.findall(
-        r'[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff'
-        r'\u3040-\u309f\u30a0-\u30ff'
-        r'\uac00-\ud7af\u3130-\u318f]', text))
-    alpha_chars = len(re.findall(r'[^\W\d_]', text, re.UNICODE)) - syllabic_chars
+    syllabic_chars = len(_CJK_SYLLABIC_RE.findall(text))
+    alpha_chars = len(_ALPHA_RE.findall(text)) - syllabic_chars
+    has_numbers = _NUMBER_RE.search(text) is not None
+
+    if syllabic_chars + alpha_chars == 0 and not has_numbers:
+        return {"passed": False, "diag": "原文无有效字符，无法校验", "reason": "invalid_content"}
 
     if syllabic_chars + alpha_chars == 0:
-        return {"passed": False, "diag": "原文无有效字符，无法校验"}
+        # 纯数字文本按字/音节计，不能因只统计字母而落到 unit_count=0。
+        cjk_branch = True
+    else:
+        cjk_branch = syllabic_chars > alpha_chars * 0.3
 
-    if syllabic_chars > alpha_chars * 0.3:
-        unit_count = syllabic_chars + alpha_chars
+    if cjk_branch:
+        unit_count = syllabic_chars + alpha_chars + _numeric_units(text, cjk_style=True)
         unit_name = "字"
         crush_ms = 20
         stretch_ms = 500
     else:
-        unit_count = len(re.findall(r"[^\W\d_]+(?:[-'][^\W\d_]+)*", text, re.UNICODE))
+        unit_count = len(_WORD_RE.findall(text)) + _numeric_units(text, cjk_style=False)
         unit_name = "词"
         crush_ms = 80
         stretch_ms = 1500
 
     if unit_count == 0:
-        return {"passed": False, "diag": "原文无有效单元，无法校验"}
+        return {"passed": False, "diag": "原文无有效单元，无法校验", "reason": "invalid_unit"}
 
     if duration_sec <= 0:
-        return {"passed": False, "diag": "音频时长为 0（空音频）"}
+        return {"passed": False, "diag": "音频时长为 0（空音频）", "reason": "empty_audio"}
+
+    ceiling = coerce_ceiling_sec(ceiling_sec)
+    if ceiling is not None and duration_sec >= ceiling * 0.95:
+        return {
+            "passed": False,
+            "diag": f"达到上限/未自然收尾 | 时长={duration_sec:.2f}s 达到或超过上限的95%（上限={ceiling:.2f}s）",
+            "reason": "ceiling_reached",
+        }
 
     ms_per_unit = (duration_sec / unit_count) * 1000
 
@@ -40,17 +187,27 @@ def assess_tts_audio_duration(duration_sec: float, text: str) -> QualityResult:
         return {
             "passed": False,
             "diag": f"挤碎 | 每{unit_name}={ms_per_unit:.1f}ms < {crush_ms}ms | {unit_name}数={unit_count} 时长={duration_sec:.2f}s",
+            "reason": "crush",
         }
     if ms_per_unit > stretch_ms:
         return {
             "passed": False,
             "diag": f"拉伸 | 每{unit_name}={ms_per_unit:.1f}ms > {stretch_ms}ms | {unit_name}数={unit_count} 时长={duration_sec:.2f}s",
+            "reason": "stretch",
         }
 
     return {
         "passed": True,
         "diag": f"正常 | 每{unit_name}={ms_per_unit:.1f}ms | {unit_name}数={unit_count} 时长={duration_sec:.2f}s",
+        "reason": "normal",
     }
+
+
+def _quality_failure_code(quality: QualityResult) -> str | None:
+    reason = quality.get("reason")
+    if isinstance(reason, str):
+        return _QUALITY_ERROR_CODES.get(reason)
+    return None
 
 
 def generate_with_quality_retry(
@@ -88,6 +245,10 @@ def generate_with_quality_retry(
             on_failure(attempt, quality, None)
         if attempt == max_retries:
             diag = quality.get("diag", "未知质量问题")
-            raise RuntimeError(
+            failure = RuntimeError(
                 f"TTS 音频质量校验连续 {max_retries} 次不合格 | {diag}"
             )
+            error_code = _quality_failure_code(quality)
+            if error_code:
+                failure.error_code = error_code
+            raise failure
