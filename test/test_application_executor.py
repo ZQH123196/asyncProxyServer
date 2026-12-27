@@ -124,3 +124,44 @@ def test_submit_endpoint_is_a_thin_shell(isolated_main, monkeypatch):
 
     assert response == {"task_id": "shell-task", "status": "pending"}
     assert seen == [("shell-task", b'{"input": "\xe4\xbd\xa0\xe5\xa5\xbd"}')]
+
+
+def test_runner_returning_none_leaves_the_record_untouched():
+    """任务体返回 None 表示未取得所有权：不写终态，也不把待执行改成成功。"""
+    store = task_store.TaskStore()
+
+    async def decline(task_id, payload):
+        return None
+
+    runner = executor.Executor(store, decline)
+
+    async def scenario():
+        await runner.submit("t1", {"input": "你好"})
+        await runner.drain()
+
+    _run(scenario())
+
+    record = store.query("t1")
+    assert record.status == task_store.PENDING
+    assert record.result is None
+
+
+def test_declining_runner_does_not_overwrite_an_existing_terminal_result():
+    """迟到的执行体即使返回 None，也不能把已写好的成功终态改回执行中或空结果。"""
+    store = task_store.TaskStore()
+
+    async def decline(task_id, payload):
+        return None
+
+    runner = executor.Executor(store, decline)
+
+    async def scenario():
+        store.submit("t1", "payload")
+        store.finish("t1", "/download/kept.opus")
+        await runner._execute("t1")
+
+    _run(scenario())
+
+    record = store.query("t1")
+    assert record.status == task_store.SUCCESS
+    assert record.result == "/download/kept.opus"

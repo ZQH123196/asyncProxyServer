@@ -543,20 +543,20 @@ def _encode_opus(raw_wav_path: str, opus_path: str) -> None:
         raise RuntimeError("opus 产物未生成")
 
 
-async def hard_tts_work(task_id: str, raw_body: bytes) -> str:
+async def hard_tts_work(task_id: str, raw_body: bytes) -> str | None:
     """转发任务的异步入口，即应用层执行器注入的任务体。
 
     任务体是阻塞调用（requests + ffmpeg），这里交给专用执行器等它跑完。
     这样事件循环不被占住，同时不再有任何 64 这类人工并发上限。
 
-    结果由执行体自己写进任务表（产物路径），这里只把同一份结果交给执行器做终态处理；
+    返回产物路径时由执行器写入 success；返回 None 表示本次执行体未取得任务
+    所有权（同 task_id 已在执行，请求体已排队待重跑），执行器据此跳过终态写入。
     执行体抛出的异常照常向上抛，由执行器把原因写进 error。
     """
     loop = asyncio.get_running_loop()
-    result = await loop.run_in_executor(
+    return await loop.run_in_executor(
         _TASK_EXECUTOR, _hard_tts_work_blocking, task_id, raw_body
     )
-    return result or ""
 
 
 def _log_task_failure(task_id: str, error: BaseException) -> None:

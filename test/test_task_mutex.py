@@ -5,6 +5,7 @@
 提交接口已经把它重置为 pending 了。
 """
 
+import asyncio
 import os
 import threading
 import time
@@ -190,3 +191,111 @@ def test_rerun_rounds_are_capped(isolated_main, monkeypatch):
     assert len(rounds) == main.MAX_RERUN_ROUNDS
     assert "spam" not in main._running_task_ids
     assert "spam" not in main._pending_rerun
+
+
+def test_resubmit_through_executor_never_writes_empty_success(isolated_main, monkeypatch):
+    """同一 task_id 运行中经真实执行器再次提交：接力续跑，终态只写有效产物路径。
+
+    怕的是：后到执行体拿到 ALREADY_RUNNING -> None，被旧代码变成空串后写
+    finish(task_id, "")，把正在跑/排队的任务覆盖成 status=success 且 result 为空。
+    """
+    main = isolated_main
+    task_id = "dup-exec"
+    first_started = threading.Event()
+    release_first = threading.Event()
+    late_observed = threading.Event()
+    seen = []
+    finish_results = []
+    blocking_returns = []
+
+    original_begin_task = main._begin_task
+
+    def observing_begin_task(tid, raw_body):
+        outcome = original_begin_task(tid, raw_body)
+        if outcome == main.ALREADY_RUNNING:
+            late_observed.set()
+        return outcome
+
+    original_finish = main._TASKS.finish
+
+    def recording_finish(tid, result):
+        finish_results.append((tid, result))
+        original_finish(tid, result)
+
+    original_blocking = main._hard_tts_work_blocking
+
+    def recording_blocking(tid, raw_body):
+        result = original_blocking(tid, raw_body)
+        blocking_returns.append((raw_body, result))
+        return result
+
+    def fake_run(tid, raw_body):
+        seen.append(raw_body)
+        if len(seen) == 1:
+            first_started.set()
+            assert release_first.wait(timeout=3)
+        return f"/download/{tid}.opus"
+
+    monkeypatch.setattr(main, "_begin_task", observing_begin_task)
+    monkeypatch.setattr(main._TASKS, "finish", recording_finish)
+    monkeypatch.setattr(main, "_hard_tts_work_blocking", recording_blocking)
+    monkeypatch.setattr(main, "_run_tts_task", fake_run)
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        await main._TASKS_EXECUTOR.submit(task_id, b'{"v":1}')
+        assert await loop.run_in_executor(None, first_started.wait, 3)
+        await main._TASKS_EXECUTOR.submit(task_id, b'{"v":2}')
+        assert await loop.run_in_executor(None, late_observed.wait, 3)
+        release_first.set()
+        await asyncio.wait_for(main._TASKS_EXECUTOR.drain(), timeout=5)
+
+    asyncio.run(scenario())
+
+    record = main._query_task(task_id)
+    assert seen == [b'{"v":1}', b'{"v":2}']
+    assert finish_results == [(task_id, f"/download/{task_id}.opus")]
+    assert all(result != "" for _, result in finish_results)
+    assert record["status"] == "success"
+    assert record["result"].endswith(".opus")
+    assert (b'{"v":2}', None) in blocking_returns
+    assert (b'{"v":1}', f"/download/{task_id}.opus") in blocking_returns
+    assert task_id not in main._running_task_ids
+    assert task_id not in main._pending_rerun
+
+
+def test_failed_task_through_executor_releases_slot_for_resubmit(isolated_main, monkeypatch):
+    """先到者异常：执行器写 failed、占位释放，后续同 task_id 提交能正常完成。"""
+    main = isolated_main
+    task_id = "fail-exec"
+    attempts = []
+
+    def flaky(tid, raw_body):
+        attempts.append(raw_body)
+        if raw_body == b'{"v":1}':
+            raise RuntimeError("上游 500")
+        return f"/download/{tid}.opus"
+
+    monkeypatch.setattr(main, "_run_tts_task", flaky)
+
+    async def scenario():
+        await main._TASKS_EXECUTOR.submit(task_id, b'{"v":1}')
+        failed = await asyncio.wait_for(
+            main._TASKS_EXECUTOR.wait(task_id), timeout=5
+        )
+        assert failed.status == "failed"
+        assert "上游 500" in failed.error
+        assert task_id not in main._running_task_ids
+        assert task_id not in main._pending_rerun
+        await main._TASKS_EXECUTOR.submit(task_id, b'{"v":2}')
+        return await asyncio.wait_for(
+            main._TASKS_EXECUTOR.wait(task_id), timeout=5
+        )
+
+    succeeded = asyncio.run(scenario())
+
+    assert attempts == [b'{"v":1}', b'{"v":2}']
+    assert succeeded.status == "success"
+    assert succeeded.result == f"/download/{task_id}.opus"
+    assert task_id not in main._running_task_ids
+    assert task_id not in main._pending_rerun
