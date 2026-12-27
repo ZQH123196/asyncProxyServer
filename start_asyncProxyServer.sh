@@ -23,13 +23,15 @@ export UV_LINK_MODE=copy
 #
 # 不用 --frozen：它不改锁，但按旧锁装，最终装出与 pyproject.toml 不符的版本，
 # 且退出码为 0，错得毫无声息。
-# 镜像用华为云。换镜像会让缓存键对不上, 全量重下; 统一一处改。
-uv sync --index-url https://repo.huaweicloud.com/repository/pypi/simple
+# 默认用华为云镜像，可用 UV_DEFAULT_INDEX 覆盖（如海外 Colab）。
+# 换镜像会让缓存键对不上, 全量重下; 统一一处改。
+UV_SYNC_INDEX="${UV_DEFAULT_INDEX:-https://repo.huaweicloud.com/repository/pypi/simple}"
+uv sync --index-url "$UV_SYNC_INDEX"
 
 # 依赖：pm2 与 pm2-logrotate。node 若由 apt 安装、无写权限，需先手动
 # sudo npm install -g pm2。
-# npm 走华为云镜像, 不用官方源。
-NPM_REGISTRY=https://repo.huaweicloud.com/repository/npm/
+# npm 默认走华为云镜像, 可用 NPM_REGISTRY 覆盖, 不用官方源。
+NPM_REGISTRY="${NPM_REGISTRY:-https://repo.huaweicloud.com/repository/npm/}"
 command -v pm2 >/dev/null || npm install -g pm2 --registry="$NPM_REGISTRY"
 pm2 describe pm2-logrotate >/dev/null 2>&1 || npm_config_registry="$NPM_REGISTRY" pm2 install pm2-logrotate
 
