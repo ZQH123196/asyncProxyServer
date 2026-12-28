@@ -197,17 +197,39 @@ def test_quality_failure_error_code_reaches_task_record(isolated_main, monkeypat
     assert "达到上限" in record.error
 
 
-def test_validate_tts_audio_quality_short_bypass_and_ceiling(isolated_main, tmp_path):
+def test_validate_tts_audio_quality_enforces_rules_for_short_audio(isolated_main, tmp_path):
     main = isolated_main
     short_wav = tmp_path / "short.wav"
     short_wav.write_bytes(_wav_of_seconds(2.0))
 
-    short_result = main._validate_tts_audio_quality(
+    # 上限 ceiling_sec ≤ 3s 时触顶也必须判失败，不能被短音频免检绕过。
+    ceiling = main._validate_tts_audio_quality(
         str(short_wav), "啊" * 4, ceiling_sec=1.0
     )
-    assert short_result["passed"] is True
-    assert short_result["reason"] == "normal"
-    assert "短音频" in short_result["diag"]
+    assert ceiling["passed"] is False
+    assert ceiling["reason"] == "ceiling_reached"
+    assert "达到上限" in ceiling["diag"]
+
+    # 正常短文本的短音频：≤3s 只免于拉伸误判，仍须先通过空音频/上限/挤碎判断。
+    short_3s = tmp_path / "short_3s.wav"
+    short_3s.write_bytes(_wav_of_seconds(3.0))
+    normal_short = main._validate_tts_audio_quality(str(short_3s), "啊" * 4)
+    assert normal_short["passed"] is True
+    assert normal_short["reason"] == "normal"
+
+    # 长文本挤碎到 ≤3s 必须判失败。
+    crushed_wav = tmp_path / "crushed.wav"
+    crushed_wav.write_bytes(_wav_of_seconds(1.0))
+    crushed = main._validate_tts_audio_quality(str(crushed_wav), "啊" * 100)
+    assert crushed["passed"] is False
+    assert crushed["reason"] == "crush"
+
+    # 0 秒空音频必须判失败。
+    empty_wav = tmp_path / "empty.wav"
+    empty_wav.write_bytes(_wav_of_seconds(0.0))
+    empty = main._validate_tts_audio_quality(str(empty_wav), "你好")
+    assert empty["passed"] is False
+    assert empty["reason"] == "empty_audio"
 
     long_wav = tmp_path / "long.wav"
     long_wav.write_bytes(_wav_of_seconds(4.0))
@@ -216,10 +238,10 @@ def test_validate_tts_audio_quality_short_bypass_and_ceiling(isolated_main, tmp_
     assert stretched["passed"] is False
     assert stretched["reason"] == "stretch"
 
-    ceiling = main._validate_tts_audio_quality(
+    ceiling_long = main._validate_tts_audio_quality(
         str(long_wav), "啊" * 4, ceiling_sec=4.0
     )
-    assert ceiling["passed"] is False
-    assert ceiling["reason"] == "ceiling_reached"
-    assert "达到上限" in ceiling["diag"]
-    assert "拉伸" not in ceiling["diag"]
+    assert ceiling_long["passed"] is False
+    assert ceiling_long["reason"] == "ceiling_reached"
+    assert "达到上限" in ceiling_long["diag"]
+    assert "拉伸" not in ceiling_long["diag"]

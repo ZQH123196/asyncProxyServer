@@ -189,6 +189,19 @@ def assess_tts_audio_duration(
             "diag": f"挤碎 | 每{unit_name}={ms_per_unit:.1f}ms < {crush_ms}ms | {unit_name}数={unit_count} 时长={duration_sec:.2f}s",
             "reason": "crush",
         }
+
+    # 极短文本（中文有效单元 ≤10 字或英文 ≤4 词）在 0 < 时长 ≤3s 时，
+    # 自然尾部静音或起音会让每个单元的平均时长虚高，免于拉伸误判。
+    # 空音频、触顶上限与挤碎已在前面的规则里裁决，这里不重复放行。
+    short_text_limit = 10 if cjk_branch else 4
+    short_audio_limit_sec = 3.0
+    if unit_count <= short_text_limit and 0 < duration_sec <= short_audio_limit_sec:
+        return {
+            "passed": True,
+            "diag": f"正常 | 短文本≤{short_text_limit}{unit_name}且音频≤{short_audio_limit_sec:g}s免于拉伸误判 | 每{unit_name}={ms_per_unit:.1f}ms | {unit_name}数={unit_count} 时长={duration_sec:.2f}s",
+            "reason": "normal",
+        }
+
     if ms_per_unit > stretch_ms:
         return {
             "passed": False,

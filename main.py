@@ -210,17 +210,18 @@ class _Artifact:
 
 
 def _task_ids_by_status() -> tuple[set[str], set[str]]:
-    """读一次任务状态，返回（失败任务, 执行中任务）两个集合。"""
-    records = _query_tasks(_TASKS.task_ids())
-    failed = {r["task_id"] for r in records if r["status"] == "failed"}
-    active = {r["task_id"] for r in records if r["status"] in ("pending", "processing")}
-    return failed, active
+    """返回（失败任务, 执行中任务）两个集合。
+
+    执行中任务取自 `TaskStore.active_task_ids()`（pending 与 running），
+    失败任务取自 `TaskStore.failed_task_ids()`；不再自行比对状态字符串。
+    """
+    return _TASKS.failed_task_ids(), _TASKS.active_task_ids()
 
 
 def _scan_artifacts(failed_ids: set[str], active_ids: set[str]) -> list[_Artifact]:
     """枚举可清理的产物。
 
-    pending/processing 任务的文件一律不入候选：它们可能正被写入或尚未编码完成。
+    pending/running 任务的文件一律不入候选：它们可能正被写入或尚未编码完成。
     TTS 单次请求超时按后端配置（默认最长 3600 秒），保留时间压到 5 分钟后，
     若把它们纳入候选，清理线程会删掉正在生成的音频与文本。
     """
@@ -377,19 +378,21 @@ async def cleanup_loop():
 
 
 async def snapshot_running_tasks_loop():
-    """周期性查询任务字典，把执行中的任务 (pending/processing) 以多行列表方式打印。
+    """周期性查询任务字典，把执行中的任务 (pending/running) 以多行列表方式打印。
 
+    执行中集合取自 `TaskStore.active_task_ids()`，running 任务不会被漏掉。
     每个任务一个对象，整体作为数组输出，绝不叠在一行，方便像列表一样浏览。
     只读任务字典，不修改状态。
     """
     while True:
         interval = SNAPSHOT_INTERVAL
         try:
+            active_ids = _TASKS.active_task_ids()
             records = _query_tasks(_TASKS.task_ids())
             tasks = [
                 {"task_id": r["task_id"], "status": r["status"]}
                 for r in records
-                if r["status"] in ("pending", "processing")
+                if r["task_id"] in active_ids
             ]
             if tasks:
                 log_event("running_tasks_snapshot", count=len(tasks), tasks=tasks)
@@ -497,16 +500,13 @@ def _validate_tts_audio_quality(
     text: str,
     ceiling_sec: float | None = None,
 ) -> dict:
-    """读取 WAV 时长并执行挤碎/拉伸检测；≤3s 的短音频直接放行。"""
+    """读取 WAV 时长并交给 `tts_quality.assess_tts_audio_duration` 统一裁决。
+
+    这里不做任何按时长前置放行：空音频、触顶上限、挤碎与拉伸都按同一套规则判断。
+    """
     import soundfile as sf
 
     duration = sf.info(wav_path).duration
-    if duration <= 3:
-        return {
-            "passed": True,
-            "diag": f"正常 | 短音频≤3s免于挤碎/拉伸检测 | 时长={duration:.2f}s",
-            "reason": "normal",
-        }
     return assess_tts_audio_duration(duration, text, ceiling_sec=ceiling_sec)
 
 
@@ -571,6 +571,19 @@ _TASKS_EXECUTOR = executor.Executor(_TASKS, hard_tts_work, on_failure=_log_task_
 执行器负责状态机与终态；它不认识的只有「执行什么」这一处，由构造参数注入。
 """
 
+def _audio_file_path(task_id: str, extension: str) -> str:
+    """拼接 `AUDIO_DIR` 下的产物路径，并校验解析后的绝对路径仍在目录边界内。
+
+    `task_id` 经过 `_sanitize_task_id` 只是第一层防御；写盘前再按解析后的
+    路径确认父目录就是 `AUDIO_DIR`，任何越界路径直接拒绝，绝不写穿目录。
+    """
+    root = Path(AUDIO_DIR).resolve()
+    candidate = (root / f"{task_id}{extension}").resolve()
+    if candidate.parent != root:
+        raise ValueError(f"task_id 解析后的路径越出 AUDIO_DIR：{task_id!r}")
+    return str(candidate)
+
+
 def _artifact_path(path: Path) -> Path:
     """下载请求里的产物路径 → 盘上路径。只认 `AUDIO_DIR` 下的 `.opus` 文件。
 
@@ -584,7 +597,11 @@ def _ws_download_chunks(path: Path):
     return ws_operations.read_file_chunks(_artifact_path(path))
 
 
-WS_OPERATIONS = ws_operations.build_operations(_TASKS_EXECUTOR, _ws_download_chunks)
+WS_OPERATIONS = ws_operations.build_operations(
+    _TASKS_EXECUTOR,
+    _ws_download_chunks,
+    normalize_task_id=_sanitize_task_id,
+)
 """WS 操作集。与 HTTP 端点共用同一个应用层执行器，不另写业务。"""
 
 WS_ENDPOINT = ws_endpoint.WsEndpoint(WS_OPERATIONS)
@@ -646,7 +663,10 @@ def _run_tts_task(task_id: str, raw_body: bytes) -> str:
     任务状态归应用层执行器写：这里成功就返回结果，失败就让异常向上抛，
     由执行器把原因写进 error。本函数不写 status，避免两处各写一份终态。
     """
-    log_event("task_start", task_id=task_id, status="processing")
+    log_event("task_start", task_id=task_id, status="running")
+    txt_path = _audio_file_path(task_id, ".txt")
+    wav_path = _audio_file_path(task_id, ".wav")
+    opus_path = _audio_file_path(task_id, ".opus")
     _TASKS.mark_running(task_id)
 
     try:
@@ -675,11 +695,10 @@ def _run_tts_task(task_id: str, raw_body: bytes) -> str:
             ).encode("utf-8")
 
         # 文本开跑即落盘：失败任务（质检不合格/请求异常）也要留文本供 debug
-        with open(os.path.join(AUDIO_DIR, f"{task_id}.txt"), "w", encoding="utf-8") as f:
+        with open(txt_path, "w", encoding="utf-8") as f:
             f.write(input_text)
 
         wav_name = f"{task_id}.wav"
-        wav_path = os.path.join(AUDIO_DIR, wav_name)
 
         def generate_audio() -> bytes:
             return backend.generate(upstream_body_json, upstream_raw_body)
@@ -725,7 +744,6 @@ def _run_tts_task(task_id: str, raw_body: bytes) -> str:
         )
 
         opus_name = f"{task_id}.opus"
-        opus_path = os.path.join(AUDIO_DIR, opus_name)
         with _encode_semaphore:
             _encode_opus(wav_path, opus_path)
 

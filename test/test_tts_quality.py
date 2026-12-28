@@ -152,3 +152,32 @@ def test_retry_exhaustion_uses_last_quality_reason_for_error_code():
 
     assert ctx.value.error_code == "tts_audio_quality_ceiling_reached"
     assert "达到上限" in str(ctx.value)
+
+
+def test_zero_duration_is_empty_audio_not_short_bypass():
+    result = assess_tts_audio_duration(0.0, "你好")
+
+    assert result["passed"] is False
+    assert result["reason"] == "empty_audio"
+
+
+def test_long_text_crushed_under_three_seconds_fails():
+    result = assess_tts_audio_duration(1.0, "啊" * 100)
+
+    assert result["passed"] is False
+    assert result["reason"] == "crush"
+
+
+def test_short_text_short_audio_passes_without_stretch_false_positive():
+    # 5 个中文字在 3 秒内属于自然短句，平均时长超过拉伸阈值不应误判。
+    result = assess_tts_audio_duration(3.0, "你好世界啊")
+
+    assert result["passed"] is True
+    assert result["reason"] == "normal"
+
+
+def test_short_text_still_fails_when_ceiling_is_touched():
+    result = assess_tts_audio_duration(2.0, "你好世界", ceiling_sec=1.0)
+
+    assert result["passed"] is False
+    assert result["reason"] == "ceiling_reached"
