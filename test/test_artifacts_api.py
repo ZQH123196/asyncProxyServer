@@ -114,7 +114,7 @@ def test_fixed_ttl_cleans_old_success_artifacts_even_without_disk_pressure(isola
     fresh = _write_artifact(main, "t-fresh.opus", mtime=now - 100)
     failed = _write_artifact(main, "t-fail.txt", mtime=now - 3700)
     active = _write_artifact(main, "t-active.opus", mtime=now - 99999)
-    monkeypatch.setattr(main.shutil, "disk_usage", lambda _: (1000, 500, 500))
+    monkeypatch.setattr(main._ARTIFACTS, "_disk_usage", lambda _: (1000, 500, 500))
 
     main._cleanup_once()
 
@@ -135,7 +135,7 @@ def test_disk_pressure_retention_still_applies_before_fixed_ttl(isolated_main, m
     # 85% 用量下动态保留时间是 1050 秒：1200 秒前过期，500 秒前仍在保留期。
     pressed = _write_artifact(main, "t-press.opus", mtime=now - 1200)
     recent = _write_artifact(main, "t-recent.opus", mtime=now - 500)
-    monkeypatch.setattr(main.shutil, "disk_usage", lambda _: (1000, 850, 150))
+    monkeypatch.setattr(main._ARTIFACTS, "_disk_usage", lambda _: (1000, 850, 150))
 
     main._cleanup_once()
 

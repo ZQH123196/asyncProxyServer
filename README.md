@@ -57,7 +57,7 @@ WS 入口挂在与 HTTP 同一个应用上，路径 `/ws`，共用同一个 host
 
 | 操作 | 入参 | 出参 |
 |---|---|---|
-| `submit` | `meta.task_id` + 二进制体（请求体） | `{taskId, status}` |
+| `submit` | `meta.task_id` + 二进制体（请求体） | `{task_id, status}` |
 | `query` | `meta.task_id` | `{task_id, status, result, error}` |
 | `queryBatch` | 二进制体 `{"task_ids": [...]}`（任务号在体里，不在帧头） | `{results: [...]}` |
 | `download` | `meta.path`（URL 路径，如 `/download/xx.opus`；仅 `.opus` 可下载；百分号编码由服务端解码） | 分块推送，最后一块 `end: true` |
@@ -103,7 +103,7 @@ WS 入口挂在与 HTTP 同一个应用上，路径 `/ws`，共用同一个 host
 | `SGLANG_TIMEOUT_SECONDS` | `3600` | 上游单次 HTTP 超时（秒） |
 | `SGLANG_MAX_ATTEMPTS` | `3` | 上游生成+质检最大尝试次数（含首次） |
 | `AUDIO_DIR` | `static_audio` | 产物目录，启动期校验存在且可写 |
-| `DISK_USAGE_START` | `0.80` | 起压线：已用率不高于此值时，成功产物不按时间删 |
+| `DISK_USAGE_START` | `0.80` | 起压线：已用率不高于此值时按固定 TTL 兜底清理，不按压力缩短 |
 | `DISK_USAGE_LIMIT` | `0.90` | 保留时间降到下限的已用率 |
 | `DISK_USAGE_CRITICAL` | `0.95` | 强制回收线：超过后删到回落到 `DISK_USAGE_LIMIT` |
 | `RETENTION_FLOOR_SECONDS` | `300` | 保留时间下限（秒） |
@@ -116,8 +116,14 @@ WS 入口挂在与 HTTP 同一个应用上，路径 `/ws`，共用同一个 host
 
 ### 包源
 
-`uv.lock` 里写死了包源（当前是**清华镜像**），同步时按它下载，所以启动脚本**没有** `PYPI_INDEX`
-之类的开关——给了也不生效。境外部署需重新生成锁文件并提交：
+`uv.lock` 里写死了包源（当前是**华为云镜像** `https://repo.huaweicloud.com/repository/pypi/simple`）。
+`start_asyncProxyServer.sh` 同步时默认走华为云镜像，可用环境变量 `UV_DEFAULT_INDEX` 覆盖（例如境外环境）：
+
+```bash
+UV_DEFAULT_INDEX=https://pypi.org/simple ./start_asyncProxyServer.sh
+```
+
+若需固化新包源，请重新生成锁文件并提交：
 
 ```bash
 uv lock --index-url https://pypi.org/simple
@@ -160,7 +166,7 @@ uv lock --index-url https://pypi.org/simple
 
 ```bash
 # 1. 改 pyproject.toml 的版本号
-uv lock --index-url https://pypi.tuna.tsinghua.edu.cn/simple
+uv lock --index-url https://repo.huaweicloud.com/repository/pypi/simple
 # 2. 装到本地并跑测试
 uv sync --frozen
 uv run pytest -q
@@ -220,7 +226,7 @@ uv run pytest -q
 接着跑的轮数上限 `MAX_RERUN_ROUNDS`（3 轮）。超出后释放并记 `task_rerun_capped`，
 调用方再提交即重新排队——避免调用方持续重试时长期占住线程与编码信号量。
 
-执行体抛异常时无条件释放占位并清掉待重跑意图（日志由任务自身记 `task_failed`）。
+执行体抛异常时无条件释放占位并清掉待重跑意图（执行器统一记一条 `task_failed` 与 `task_failed_trace`）。
 不释放会让该 `task_id` 此后永远被当作「已在跑」，再也没人执行。
 
 ## 日志
@@ -241,13 +247,20 @@ uv run pytest -q
 
 ```
 asyncProxyServer/
-├── main.py                    FastAPI 入口与启动期检查
+├── main.py                    FastAPI 薄装配层、AppRuntime/create_app() 工厂与启动入口
+├── task_mutex.py              TaskMutexRunner：同 task_id 互斥、接力重跑与轮数封顶
+├── tts_pipeline.py            TtsPipeline：请求清洗 → 落盘 → 质检重试 → Opus 编码
+├── artifact_store.py          ArtifactStore：产物路径校验、读写删除与磁盘清理
 ├── env_config.py              配置与依赖锁检查
 ├── log_sink.py                日志折行渲染 + 有界队列批量落盘
 ├── retention.py               磁盘用量 → 保留时间映射（纯函数）
-├── tts_quality.py             时长挤碎 / 拉伸检测与上限分类
+├── tts_quality.py             请求字段剥离、WAV 时长质检、挤碎/拉伸检测与上限分类
 ├── tts_backends.py            原始请求体透传 SGLANG_URL 的适配层
-├── conftest.py                让 test/ 下的测试能导入项目根模块
+├── task_store.py              应用层任务表（与 alignServer 逐字节同源）
+├── executor.py                应用层执行器（与 alignServer 逐字节同源）
+├── ws_endpoint.py             WS 网络层帧协议（与 alignServer 逐字节同源）
+├── ws_operations.py           WS 操作集（与 alignServer 逐字节同源）
+├── conftest.py                测试隔离夹具与项目根路径
 ├── start_asyncProxyServer.sh  生产唯一入口：装依赖 + pm2 启动
 ├── pyproject.toml             依赖声明（钉版本）
 ├── uv.lock                    整棵依赖树的精确版本
@@ -263,8 +276,13 @@ asyncProxyServer/
     ├── test_task_store.py     任务字典：提交幂等、查询、并发安全
     ├── test_tts_quality.py
     ├── test_tts_quality_fixtures.py 真实样本口径与上限分类回归
+    ├── test_tts_pipeline.py   TtsPipeline 与质检新入口
     ├── test_tts_backends.py   透传请求与错误映射单测（全 mock）
     ├── test_backend_routing.py 不按 model 路由、重试次数与错误码单测
+    ├── test_artifact_store.py 产物路径安全、删除与清理循环
+    ├── test_artifacts_api.py  产物 HTTP 接口与清理策略
+    ├── test_app_runtime.py    create_runtime/create_app 进程内隔离与 lifespan
+    ├── test_ws_main_integration.py WS 入口进程内集成
     ├── __init__.py
     ├── testAsync.sh           端到端冒烟（需服务与上游均已起）
     └── testAsync6k.sh

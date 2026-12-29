@@ -66,14 +66,14 @@ def _response_excerpt(response: Any) -> str:
     return str(text).strip()[:_EXCERPT_LIMIT]
 
 
-def _ensure_2xx(response: Any, backend_label: str, action: str) -> None:
+def _ensure_2xx(response: Any) -> None:
     status = getattr(response, "status_code", 0)
     if 200 <= status < 300:
         return
     excerpt = _response_excerpt(response)
     suffix = f": {excerpt}" if excerpt else ""
     raise TtsBackendError(
-        f"{backend_label} {action} 返回 HTTP {status}{suffix}",
+        f"SGLANG 语音合成 返回 HTTP {status}{suffix}",
         "tts_upstream_http_error",
     )
 
@@ -88,7 +88,7 @@ class SglangBackend:
     name: str = field(default="sglang", init=False)
     http: Any = field(default_factory=build_pooled_session, repr=False, compare=False)
 
-    def generate(self, body_json: dict[str, Any], raw_body: bytes) -> bytes:
+    def generate(self, raw_body: bytes) -> bytes:
         try:
             response = self.http.post(
                 self.url,
@@ -105,8 +105,14 @@ class SglangBackend:
             raise TtsBackendError(
                 f"SGLANG 请求失败：{exc}", "tts_upstream_http_error"
             ) from exc
-        _ensure_2xx(response, "SGLANG", "语音合成")
+        _ensure_2xx(response)
         return response.content
+
+    def close(self) -> None:
+        """关闭底层共享 Session 连接池。由应用运行期在关停时调用。"""
+        close = getattr(self.http, "close", None)
+        if callable(close):
+            close()
 
 
 def build_backend(env: Any) -> SglangBackend:

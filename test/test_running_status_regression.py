@@ -4,46 +4,51 @@ import asyncio
 
 import pytest
 
+from artifact_store import AUDIO_EXTS
 
-def test_task_ids_by_status_includes_running_tasks(isolated_main):
-    main = isolated_main
-    main._TASKS.submit("t-running", b"{}")
-    main._TASKS.mark_running("t-running")
-    main._TASKS.submit("t-pending", b"{}")
-    main._TASKS.submit("t-failed", b"{}")
-    main._TASKS.fail("t-failed", "boom")
 
-    failed_ids, active_ids = main._task_ids_by_status()
+def test_task_ids_by_status_includes_running_tasks(isolated_runtime):
+    runtime = isolated_runtime.runtime
+    tasks = runtime.tasks
+    tasks.submit("t-running", b"{}")
+    tasks.mark_running("t-running")
+    tasks.submit("t-pending", b"{}")
+    tasks.submit("t-failed", b"{}")
+    tasks.fail("t-failed", "boom")
+
+    failed_ids, active_ids = runtime.artifact_store._task_ids_by_status()
 
     assert failed_ids == {"t-failed"}
     assert active_ids == {"t-pending", "t-running"}
 
 
-def test_cleanup_keeps_running_task_artifacts_even_under_disk_pressure(isolated_main, monkeypatch):
-    main = isolated_main
-    main._TASKS.submit("t-running", b"{}")
-    main._TASKS.mark_running("t-running")
-    audio_dir = main.AUDIO_DIR
+def test_cleanup_keeps_running_task_artifacts_even_under_disk_pressure(isolated_runtime):
+    runtime = isolated_runtime.runtime
+    tasks = runtime.tasks
+    tasks.submit("t-running", b"{}")
+    tasks.mark_running("t-running")
+    audio_dir = runtime.artifact_store.audio_dir
     artifacts = []
-    for extension in main.AUDIO_EXTS:
-        path = f"{audio_dir}/t-running{extension}"
-        with open(path, "wb") as stream:
-            stream.write(b"x")
+    for extension in AUDIO_EXTS:
+        path = audio_dir / f"t-running{extension}"
+        path.write_bytes(b"x")
         artifacts.append(path)
 
     # 用量 96% 触发强制回收；运行中任务的文件仍须被保护。
-    monkeypatch.setattr(main.shutil, "disk_usage", lambda _: (1000, 960, 40))
+    runtime.artifact_store._disk_usage = lambda _: (1000, 960, 40)
 
-    main._cleanup_once()
+    runtime.artifact_store.cleanup_once()
 
     for path in artifacts:
-        assert main.os.path.exists(path)
+        assert path.exists()
 
 
-def test_snapshot_counts_running_tasks_with_running_status(isolated_main, monkeypatch):
-    main = isolated_main
-    main._TASKS.submit("t-running", b"{}")
-    main._TASKS.mark_running("t-running")
+def test_snapshot_counts_running_tasks_with_running_status(isolated_runtime, monkeypatch):
+    import main
+
+    runtime = isolated_runtime.runtime
+    runtime.tasks.submit("t-running", b"{}")
+    runtime.tasks.mark_running("t-running")
 
     calls = []
 
@@ -56,11 +61,11 @@ def test_snapshot_counts_running_tasks_with_running_status(isolated_main, monkey
     async def stop_after_one_round(_interval):
         raise _StopLoop
 
-    monkeypatch.setattr(main, "log_event", recording_log_event)
+    runtime.log_event = recording_log_event
     monkeypatch.setattr(main.asyncio, "sleep", stop_after_one_round)
 
     with pytest.raises(_StopLoop):
-        asyncio.run(main.snapshot_running_tasks_loop())
+        asyncio.run(runtime.run_snapshot_loop())
 
     snapshots = [payload for event, payload in calls if event == "running_tasks_snapshot"]
     assert len(snapshots) == 1

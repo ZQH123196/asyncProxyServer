@@ -1,180 +1,150 @@
-"""WS 入口挂进 `main`：操作集、启动期依赖检查、真实请求往返。
+"""WS 入口挂进 `main`：进程内隔离构造 runtime 与 app，走真实 ASGI 往返。
 
-`main` 的导入会填充配置缓存、接管日志，副作用不可逆。故碰 `main` 的用例一律
-起子进程跑，不去污染同进程的其他用例。
+`main` 导入期不再有副作用；每个用例用独立 `tmp_path` 构造 `create_runtime` 与
+`create_app`，进程内运行真实 ASGI 服务，不再启动 Python 子进程。
 """
 
+import asyncio
 import json
-import os
-import subprocess
-import sys
-import textwrap
+import socket
+import threading
+import time
 from pathlib import Path
 
 import pytest
+import uvicorn
+import websockets.sync.client
 
-pytestmark = [pytest.mark.ws, pytest.mark.main_subprocess]
+import main
+from tts_backends import TtsBackendError
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+pytestmark = [pytest.mark.ws]
 
-STARTUP_VARIABLES = (
-    "HOST",
-    "PORT",
-    "SGLANG_URL",
-    "SGLANG_TIMEOUT_SECONDS",
-    "SGLANG_MAX_ATTEMPTS",
-    "ZONOS3_URL",
-    "ZONOS3_TIMEOUT_SECONDS",
-    "ZONOS3_CONCURRENCY",
-    "ZONOS3_MAX_ATTEMPTS",
-    "WIN_AI_URL",
-    "MING_URL",
-    "MING_TIMEOUT_SECONDS",
-    "MING_CONCURRENCY",
-    "MING_POLL_INTERVAL_SECONDS",
-    "MING_MAX_ATTEMPTS",
-    "AUDIO_DIR",
-    "DISK_USAGE_START",
-    "DISK_USAGE_LIMIT",
-    "DISK_USAGE_CRITICAL",
-    "RETENTION_FLOOR_SECONDS",
-    "RETENTION_MAX_SECONDS",
-    "SUCCESS_TTL_SECONDS",
-    "MAX_CONCURRENT_TASKS",
-    "ENCODE_CONCURRENCY",
-    "OPUS_COMPRESSION_LEVEL",
-)
-"""`main` 启动期会读的变量。子进程只按本文件给的值启动它们。
-
-别的用例改完 `os.environ` 未必还原干净，继承过来会让 `main` 带着别人的配置启动，
-甚至直接拒绝启动。测启动检查的用例必须自己掌握这些值。
-"""
+TEST_TIMEOUT_SECONDS = 30.0
 
 
-def _run_in_child(body: str, audio_dir: Path) -> subprocess.CompletedProcess:
-    """在子进程里跑一段用 `main` 的代码，返回它的输出。
-
-    子进程沿用父进程的 sys.path：本项目的依赖装在跑测试的那套环境里。
-    以 `-c` 下发脚本，故 `sys.path[0]` 是当前工作目录（项目根），模块可直接导入。
-    """
-    inherited = {
-        name: value
-        for name, value in os.environ.items()
-        if "PYTEST" not in name and name not in STARTUP_VARIABLES
-    }
-    environment = dict(
-        inherited,
-        AUDIO_DIR=str(audio_dir),
-        SGLANG_URL="http://127.0.0.1:1/v1/audio/speech",
-    )
-    # 先清掉首行空行再 dedent：首行为空时 dedent 找不到公共缩进，脚本会带着缩进下发。
-    script = textwrap.dedent(body.strip("\n"))
-    if os.environ.get("WS_SHOW_CHILD"):
-        print(script)
-    return subprocess.run(
-        [sys.executable, "-u", "-c", script],
-        cwd=PROJECT_ROOT,
-        env=environment,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
 
 
-def test_main_registers_the_websocket_route(tmp_path):
-    """WS 路由挂在同一个 HTTP 应用的 `/ws` 上，不开第二个端口。"""
-    result = _run_in_child(
-        """
-        import main
-        routes = {getattr(route, "path", None) for route in main.app.routes}
-        print(sorted(path for path in routes if path))
-        """,
-        tmp_path,
-    )
+class _InProcessServer:
+    """在后台线程里跑给定 ASGI app，并按需启用 lifespan。"""
 
-    assert result.returncode == 0, result.stderr
-    assert "'/ws'" in result.stdout
+    def __init__(self, app, *, lifespan: str = "off") -> None:
+        self.app = app
+        self.port = _free_port()
+        self.server = uvicorn.Server(
+            uvicorn.Config(
+                app,
+                host="127.0.0.1",
+                port=self.port,
+                log_level="warning",
+                lifespan=lifespan,
+                ws_max_size=None,
+                ws_ping_interval=None,
+            )
+        )
+        self.thread = threading.Thread(target=self.server.run, daemon=True, name="ws-main-test")
 
-
-def test_startup_fails_when_the_websocket_client_is_missing(tmp_path):
-    """缺 websockets 时启动即失败，不留「服务起来了但 WS 不可用」。"""
-    result = _run_in_child(
-        """
-        import sys
-        sys.modules["websockets"] = None
-        import main
-        """,
-        tmp_path,
-    )
-
-    assert result.returncode != 0
-
-
-def test_submit_then_query_over_a_real_connection(tmp_path):
-    """WS 上提交拿任务号，WS 上查得到终态与结果，全程走 main 装配的操作集。"""
-    result = _run_in_child(
-        """
-        import json, threading, time
-        import main, uvicorn, websockets.sync.client
-
-        async def fake_task(task_id, raw_body):
-            return f"/download/{task_id}.opus"
-
-        main._TASKS_EXECUTOR._run = fake_task
-
-        def _header_of(raw):
-            # 头结束的位置：从左往右数括号深度，回到零处即头尾。
-            depth, inside_string = 0, False
-            for index, byte in enumerate(raw):
-                if inside_string:
-                    inside_string = byte != 0x22
-                elif byte == 0x22:
-                    inside_string = True
-                elif byte == 0x7B:
-                    depth += 1
-                elif byte == 0x7D:
-                    depth -= 1
-                    if depth == 0:
-                        return json.loads(raw[:index + 1])
-
-        # 起真的 app：路由、握手、帧都由 ASGI 服务器处理，不经单独监听的入口。
-        server = uvicorn.Server(uvicorn.Config(
-            main.app, host="127.0.0.1", port=47101, log_level="warning", lifespan="off",
-            ws_max_size=None, ws_ping_interval=None))
-        threading.Thread(target=server.run, daemon=True).start()
-        for _ in range(3000):
-            if server.started:
-                break
+    def __enter__(self):
+        self.thread.start()
+        deadline = time.monotonic() + TEST_TIMEOUT_SECONDS
+        while not self.server.started:
+            if time.monotonic() > deadline:
+                raise AssertionError("ASGI 服务未在超时内就绪")
             time.sleep(0.01)
-        assert server.started, "uvicorn 未在 30 秒内就绪"
+        return self
 
-        def call(client, op, meta, body=b""):
-            header = json.dumps({"v": 1, "id": op, "op": op, "meta": meta, "length": len(body)})
-            client.send(header.encode() + body)
-            message = client.recv()
-            raw = message if isinstance(message, bytes) else message.encode()
-            return raw, _header_of(raw)
+    def __exit__(self, *exc_info):
+        self.server.should_exit = True
+        self.thread.join(TEST_TIMEOUT_SECONDS)
 
-        try:
-            with websockets.sync.client.connect("ws://127.0.0.1:47101/ws", max_size=None, ping_interval=None) as client:
-                submitted = call(client, "submit", {"task_id": "t-1"}, b'{"input": "hi"}')
-                # 等任务到终态再查：查询不看时序，只看最终状态与结果。
-                for _ in range(200):
-                    queried = call(client, "query", {"task_id": "t-1"})
-                    if queried[1]["status"] == "success":
-                        break
-                    time.sleep(0.01)
-        finally:
-            server.should_exit = True
-        print(json.dumps({"submitted": submitted[1], "queried": queried[1]}))
-        """,
-        tmp_path,
-    )
 
-    assert result.returncode == 0, result.stderr
-    answer = json.loads(result.stdout.strip().splitlines()[-1])
-    assert answer["submitted"] == {"task_id": "t-1", "status": "pending", "id": "submit", "length": 0}
-    assert answer["queried"] == {
+def _frame(operation_id: str, op: str, meta: dict | None = None, body: bytes = b"") -> bytes:
+    header = json.dumps({"v": 1, "id": operation_id, "op": op, "meta": meta or {}, "length": len(body)})
+    return header.encode() + body
+
+
+def _split(raw: bytes) -> tuple[dict, bytes]:
+    depth, inside_string, escaped = 0, False, False
+    for index, byte in enumerate(raw):
+        if escaped:
+            escaped = False
+            continue
+        if inside_string:
+            if byte == 0x5C:
+                escaped = True
+            elif byte == 0x22:
+                inside_string = False
+        elif byte == 0x22:
+            inside_string = True
+        elif byte == 0x7B:
+            depth += 1
+        elif byte == 0x7D:
+            depth -= 1
+            if depth == 0:
+                return json.loads(raw[: index + 1]), raw[index + 1 :]
+    raise AssertionError("响应帧头不完整")
+
+
+def _call(client, op: str, meta: dict, body: bytes = b"") -> tuple[bytes, dict, bytes]:
+    client.send(_frame(op, op, meta, body))
+    message = client.recv()
+    raw = message if isinstance(message, bytes) else message.encode()
+    header, rest = _split(raw)
+    return raw, header, rest
+
+
+def test_main_registers_the_websocket_route(isolated_runtime):
+    """WS 路由挂在同一个 HTTP 应用的 `/ws` 上，不开第二个端口。"""
+    routes = {
+        getattr(route, "path", None) for route in isolated_runtime.app.routes
+    }
+    assert "/ws" in routes
+
+
+def test_startup_fails_when_the_websocket_client_is_missing(isolated_runtime, monkeypatch, tmp_path):
+    """缺 websockets 时 bootstrap 立即以退出码 1 终止并输出 startup_config_error。"""
+    import sys
+
+    monkeypatch.setattr(main, "load_server_env", lambda: isolated_runtime.env)
+    monkeypatch.setattr(main, "check_lockfile", lambda problems: None)
+    monkeypatch.setitem(sys.modules, "websockets", None)
+
+    sink = isolated_runtime.sink
+    with pytest.raises(SystemExit) as exc:
+        main.bootstrap(log_sink=sink)
+
+    assert exc.value.code == 1
+    assert any("startup_config_error" in line for line in sink.lines)
+
+
+def test_submit_then_query_over_a_real_connection(isolated_runtime, monkeypatch):
+    """WS 上提交拿任务号，WS 上查得到终态与结果，全程经进程内 runtime 的装配操作集。"""
+
+    async def fake_task(task_id, raw_body):
+        return f"/download/{task_id}.opus"
+
+    monkeypatch.setattr(isolated_runtime.runtime.mutex_runner, "run_blocking", lambda tid, body: f"/download/{tid}.opus")
+
+    with _InProcessServer(isolated_runtime.app) as server:
+        with websockets.sync.client.connect(
+            f"ws://127.0.0.1:{server.port}/ws",
+            max_size=None,
+            ping_interval=None,
+            open_timeout=TEST_TIMEOUT_SECONDS,
+        ) as client:
+            _, submitted, _ = _call(client, "submit", {"task_id": "t-1"}, b'{"input": "hi"}')
+            for _ in range(200):
+                _, queried, _ = _call(client, "query", {"task_id": "t-1"})
+                if queried["status"] == "success":
+                    break
+                time.sleep(0.01)
+
+    assert submitted == {"task_id": "t-1", "status": "pending", "id": "submit", "length": 0}
+    assert queried == {
         "id": "query",
         "task_id": "t-1",
         "status": "success",
@@ -185,63 +155,89 @@ def test_submit_then_query_over_a_real_connection(tmp_path):
     }
 
 
-def test_download_reads_a_percent_encoded_chinese_artifact(tmp_path):
+def test_download_reads_a_percent_encoded_chinese_artifact(isolated_runtime):
     """下载按 `meta.path` 取产物；URL 里的中文百分号编码能解码到盘上文件名。"""
     payload = b"\x00\x01opus-bytes"
-    (tmp_path / "中文.opus").write_bytes(payload)
-    result = _run_in_child(
-        """
-        import json, threading, time
-        import main, uvicorn, websockets.sync.client
+    audio_dir = Path(isolated_runtime.runtime.artifact_store.audio_dir)
+    (audio_dir / "中文.opus").write_bytes(payload)
 
-        def _split(raw):
-            raw = raw if isinstance(raw, bytes) else raw.encode()
-            depth, inside_string = 0, False
-            for index, byte in enumerate(raw):
-                if inside_string:
-                    inside_string = byte != 0x22
-                elif byte == 0x22:
-                    inside_string = True
-                elif byte == 0x7B:
-                    depth += 1
-                elif byte == 0x7D:
-                    depth -= 1
-                    if depth == 0:
-                        return json.loads(raw[:index + 1]), raw[index + 1:]
+    with _InProcessServer(isolated_runtime.app) as server:
+        with websockets.sync.client.connect(
+            f"ws://127.0.0.1:{server.port}/ws",
+            max_size=None,
+            ping_interval=None,
+            open_timeout=TEST_TIMEOUT_SECONDS,
+        ) as client:
+            client.send(
+                _frame(
+                    "req-download",
+                    "download",
+                    {"path": "/download/%E4%B8%AD%E6%96%87.opus"},
+                )
+            )
+            chunks = []
+            while True:
+                raw = client.recv()
+                raw = raw if isinstance(raw, bytes) else raw.encode()
+                frame_header, chunk = _split(raw)
+                chunks.append(chunk)
+                if frame_header["end"]:
+                    break
 
-        server = uvicorn.Server(uvicorn.Config(
-            main.app, host="127.0.0.1", port=47102, log_level="warning", lifespan="off",
-            ws_max_size=None, ws_ping_interval=None))
-        threading.Thread(target=server.run, daemon=True).start()
-        for _ in range(3000):
-            if server.started:
-                break
-            time.sleep(0.01)
-        assert server.started, "uvicorn 未在 30 秒内就绪"
+    assert b"".join(chunks) == payload
+    assert frame_header["end"] is True
 
-        chunks = []
-        try:
-            with websockets.sync.client.connect("ws://127.0.0.1:47102/ws", max_size=None, ping_interval=None) as client:
-                header = json.dumps({
-                    "v": 1,
-                    "id": "req-download",
-                    "op": "download",
-                    "meta": {"path": "/download/%E4%B8%AD%E6%96%87.opus"},
-                    "length": 0,
-                })
-                client.send(header.encode())
-                while True:
-                    frame_header, chunk = _split(client.recv())
-                    chunks.append(chunk)
-                    if frame_header["end"]:
-                        break
-        finally:
-            server.should_exit = True
-        print(json.dumps({"bytes": b"".join(chunks).hex(), "end": frame_header["end"]}))
-        """,
-        tmp_path,
-    )
 
-    assert result.returncode == 0, result.stderr
-    answer = json.loads(result.stdout.strip().splitlines()[-1])
-    assert answer == {"bytes": payload.hex(), "end": True}
+def test_submit_through_http_succeeds_and_writes_artifact(isolated_runtime, monkeypatch):
+    """进程内 create_app 的 HTTP 路由与同一 runtime 绑定：提交后任务表记录 pending。"""
+    runtime = isolated_runtime.runtime
+    seen = []
+
+    async def fake_execute(task_id, raw_body):
+        seen.append((task_id, raw_body))
+        return "unused"
+
+    from executor import Executor
+
+    monkeypatch.setattr(runtime, "executor", Executor(runtime.tasks, fake_execute))
+
+    class _FakeRequest:
+        async def body(self):
+            return b'{"input": "hello"}'
+
+    async def scenario():
+        response = await isolated_runtime.app.state.proxy_start_tts(_FakeRequest(), "t-http")
+        await runtime.executor.drain()
+        return response
+
+    response = asyncio.run(scenario())
+
+    assert response == {"task_id": "t-http", "status": "pending"}
+    assert seen == [("t-http", b'{"input": "hello"}')]
+
+
+def test_failed_task_through_ws_reports_error_code(isolated_runtime, monkeypatch):
+    """WS 上查询失败任务能拿到结构化 error_code，验证执行器与管线错误分类贯通。"""
+    runtime = isolated_runtime.runtime
+
+    def boom(task_id, raw_body):
+        raise TtsBackendError("upstream timeout", "tts_upstream_timeout")
+
+    monkeypatch.setattr(runtime.mutex_runner, "run_blocking", boom)
+
+    with _InProcessServer(isolated_runtime.app) as server:
+        with websockets.sync.client.connect(
+            f"ws://127.0.0.1:{server.port}/ws",
+            max_size=None,
+            ping_interval=None,
+            open_timeout=TEST_TIMEOUT_SECONDS,
+        ) as client:
+            _call(client, "submit", {"task_id": "t-fail"}, b'{"input": "hi"}')
+            for _ in range(200):
+                _, queried, _ = _call(client, "query", {"task_id": "t-fail"})
+                if queried["status"] in ("success", "failed"):
+                    break
+                time.sleep(0.01)
+
+    assert queried["status"] == "failed"
+    assert queried["error_code"] == "tts_upstream_timeout"

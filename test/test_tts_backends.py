@@ -42,7 +42,7 @@ def test_sglang_backend_forwards_raw_body_unchanged_and_maps_http_error():
     )
 
     raw_body = '{"model":"任意模型名","input":"你好"}'.encode()
-    audio = backend.generate({"model": "另一个名字", "input": "你好"}, raw_body)
+    audio = backend.generate(raw_body)
 
     assert audio == WAV_BYTES
     _, url, kwargs = http.calls[0]
@@ -58,7 +58,7 @@ def test_sglang_backend_forwards_raw_body_unchanged_and_maps_http_error():
         http=FakeHttp(response=FakeResponse(502, text="bad gateway")),
     )
     with pytest.raises(TtsBackendError) as ctx:
-        failing.generate({"input": "你好"}, b"{}")
+        failing.generate(b"{}")
     assert ctx.value.error_code == "tts_upstream_http_error"
     assert "502" in str(ctx.value)
     assert "bad gateway" in str(ctx.value)
@@ -80,7 +80,7 @@ def test_sglang_backend_maps_transport_errors(raised, error_code):
     )
 
     with pytest.raises(TtsBackendError) as ctx:
-        backend.generate({"input": "你好"}, b"{}")
+        backend.generate(b"{}")
 
     assert ctx.value.error_code == error_code
 
@@ -160,3 +160,25 @@ def test_pooled_session_ignores_upstream_set_cookie_and_stays_stateless():
     assert len(session.cookies) == 0
     assert "Cookie" not in second.request.headers
     assert adapter.requests[1].headers.get("Cookie") is None
+
+
+def test_sglang_backend_close_closes_underlying_session():
+    class ClosingHttp(FakeHttp):
+        def __init__(self):
+            super().__init__()
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    http = ClosingHttp()
+    backend = SglangBackend(
+        url="http://sglang:8000/v1/audio/speech",
+        timeout_seconds=60,
+        max_attempts=1,
+        http=http,
+    )
+
+    backend.close()
+
+    assert http.closed is True

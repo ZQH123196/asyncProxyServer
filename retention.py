@@ -2,7 +2,7 @@
 
 判据（本项目定案）：
 
-1. 用量 ≤ `start`：成功产物不按时间删。磁盘当缓存用。
+1. 用量 ≤ `start`：成功产物按固定 TTL 兜底清理（不按磁盘压力缩短）。磁盘当缓存用。
 2. `start` < 用量 ≤ `limit`：保留时间从 `max_seconds` 线性降到 `floor_seconds`。
 3. 用量 > `limit`：保留 `floor_seconds`。
 4. 用量 > `critical`：强制回收。按「失败优先、类内最旧优先」删到用量回到 `limit`，
@@ -15,7 +15,7 @@
 成功产物另有固定时间 TTL 兜底（`SUCCESS_TTL_SECONDS`，默认 3600 秒）：
 无论磁盘用量高低，成功产物超过该 TTL 即进入删除候选；磁盘压力只会把保留时间压得更短。
 
-映射是可测的纯函数；磁盘探测与文件删除在调用方（main.py）。
+映射是可测的纯函数；磁盘探测与文件删除在 `artifact_store.py`。
 """
 
 from __future__ import annotations

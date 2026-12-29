@@ -1,16 +1,17 @@
-"""让测试文件能用 `from env_config import ...` 直接导入项目根下的模块。
+"""测试公共夹具：项目根路径与进程内独立 runtime。
 
-业务代码是平铺布局（模块间互为平铺 import），没有 src/ 目录。测试收进 test/
-后，pytest 只会把 test/ 放进 sys.path，项目根不在其中，直接跑 `pytest` 会报
-ModuleNotFoundError；只有 `python -m pytest` 能跑通——那是因为它额外把当前
-工作目录塞进了 sys.path，属于掩盖问题而非解决问题。此处显式补上项目根，
-使 `pytest`、`uv run pytest`、以及从任意目录指定路径运行都一致。
+- 把项目根补进 `sys.path`，让 `pytest`、`uv run pytest` 与 `python -m pytest`
+  在任意 cwd 下都能导入平铺模块。
+- `isolated_runtime`：每个用例用独立 `tmp_path` 构造 `AppRuntime` 与
+  `create_app(runtime)`，进程内隔离，不共享目录、不污染全局环境变量。
+- `isolated_main`：薄代理，把旧测试对 `main` 模块级符号的引用转发到当前用例
+  runtime 与 app 上，供既有单测平滑迁移。
 """
 
-import os
-import subprocess
+from __future__ import annotations
+
 import sys
-import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -19,73 +20,142 @@ _PROJECT_ROOT = str(Path(__file__).resolve().parent)
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
+from env_config import ServerEnv  # noqa: E402
+from retention import RetentionPolicy  # noqa: E402
 
-_MAIN_TMP: tempfile.TemporaryDirectory | None = None
+
+class _CapturingSink:
+    """进程内测试用日志 sink：只收集行，不起后台线程。"""
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+
+    def write_line(self, line: str) -> None:
+        self.lines.append(line)
+
+    def close(self) -> None:
+        pass
 
 
-def _shared_main_tmp() -> str:
-    """整个测试会话共用一套目录。
+def _server_env(tmp_path: Path) -> ServerEnv:
+    audio_dir = tmp_path / "audio"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    return ServerEnv(
+        host="127.0.0.1",
+        port=6006,
+        sglang_url="http://127.0.0.1:1/v1/audio/speech",
+        sglang_timeout_seconds=60,
+        sglang_max_attempts=3,
+        audio_dir=str(audio_dir),
+        retention=RetentionPolicy(
+            start=0.80,
+            limit=0.90,
+            critical=0.95,
+            floor_seconds=300,
+            max_seconds=1800,
+            success_ttl_seconds=3600,
+        ),
+        max_concurrent_tasks=256,
+        encode_concurrency=4,
+        opus_compression_level=5,
+    )
 
-    main 是模块级单例：AUDIO_DIR 在 import 期就定死了，
-    换成每个用例一个新目录会让第二次 import 之后仍指向已删的旧路径。
-    用例之间的隔离靠「每个用例清空任务字典」。
-    """
-    global _MAIN_TMP
-    if _MAIN_TMP is None:
-        _MAIN_TMP = tempfile.TemporaryDirectory()
-    return _MAIN_TMP.name
+
+@dataclass
+class IsolatedRuntime:
+    runtime: object
+    app: object
+    env: ServerEnv
+    sink: _CapturingSink
 
 
 @pytest.fixture()
-def isolated_main(monkeypatch):
-    """在临时目录里导入 main，并绕开「依赖锁 / ffmpeg」这类与用例无关的启动检查。
-
-    main 在 import 期就跑启动检查、建库、探上游。不隔离的话，import 会在
-    cwd 下建出 tts_tasks.db，且宿主机没装全依赖时整组用例直接崩。
-    """
-    root = _shared_main_tmp()
-    monkeypatch.setenv("AUDIO_DIR", os.path.join(root, "audio"))
-    monkeypatch.setenv("SGLANG_URL", "http://127.0.0.1:1/v1/audio/speech")
-    for name in (
-        "HOST", "PORT", "DISK_USAGE_START", "DISK_USAGE_LIMIT", "DISK_USAGE_CRITICAL",
-        "RETENTION_FLOOR_SECONDS", "RETENTION_MAX_SECONDS", "SUCCESS_TTL_SECONDS",
-        "MAX_CONCURRENT_TASKS", "ENCODE_CONCURRENCY", "OPUS_COMPRESSION_LEVEL",
-        "SGLANG_TIMEOUT_SECONDS", "SGLANG_MAX_ATTEMPTS",
-        "ZONOS3_URL", "ZONOS3_TIMEOUT_SECONDS", "ZONOS3_CONCURRENCY", "ZONOS3_MAX_ATTEMPTS",
-        "WIN_AI_URL", "MING_URL", "MING_TIMEOUT_SECONDS", "MING_CONCURRENCY",
-        "MING_POLL_INTERVAL_SECONDS", "MING_MAX_ATTEMPTS",
-    ):
-        monkeypatch.delenv(name, raising=False)
-
-    import env_config
-
-    monkeypatch.setattr(env_config, "check_lockfile", lambda problems: None)
-    # ffmpeg 是否存在与本组用例的被测对象无关：直接当它存在且带 libopus。
-    monkeypatch.setattr(env_config.shutil, "which", lambda name: "/usr/bin/ffmpeg")
-    monkeypatch.setattr(
-        env_config.subprocess,
-        "run",
-        lambda *args, **kwargs: subprocess.CompletedProcess(
-            args=[], returncode=0, stdout=" A..... libopus    libopus Opus", stderr=""
-        ),
-    )
-
+def isolated_runtime(tmp_path):
+    """进程内独立 runtime + app：独立 tmp 目录、独立任务表、无导入期副作用。"""
     import main
 
-    yield main
-
-    _wipe_tasks(main)
-    _wipe_audio(main)
-
-
-def _wipe_tasks(main):
-    main._TASKS.clear()
+    env = _server_env(tmp_path)
+    sink = _CapturingSink()
+    runtime = main.create_runtime(env, log_sink=sink)
+    app = main.create_app(runtime)
+    yield IsolatedRuntime(runtime=runtime, app=app, env=env, sink=sink)
+    runtime.close()
 
 
-def _wipe_audio(main):
-    # AUDIO_DIR 可能被某个用例 monkeypatch 到不存在的路径，收尾以真实目录为准。
-    audio_dir = os.path.join(_shared_main_tmp(), "audio")
-    if not os.path.isdir(audio_dir):
-        return
-    for name in os.listdir(audio_dir):
-        os.remove(os.path.join(audio_dir, name))
+class _MainProxy:
+    """旧测试对 `main` 模块符号的访问转发到当前用例 runtime / app。
+
+    属性仅在读取时绑定，因此 monkeypatch 替换 `main._TTS_BACKEND` 之类的符号
+    会落到本对象上；测试里直接调用的入口（如 `_run_tts_task`）也一并暴露。
+    """
+
+    def __init__(self, isolated: IsolatedRuntime) -> None:
+        runtime = isolated.runtime
+        env = isolated.env
+        from fastapi import HTTPException
+
+        self._runtime = runtime
+        self._isolated = isolated
+        self.app = isolated.app
+        self.HTTPException = HTTPException
+        self.AUDIO_DIR = env.audio_dir
+        self.SERVER_ENV = env
+        self.MAX_CONCURRENT_TASKS = env.max_concurrent_tasks
+        self.ENCODE_CONCURRENCY = env.encode_concurrency
+        self.OPUS_COMPRESSION_LEVEL = env.opus_compression_level
+        self._LOG_SINK = isolated.sink
+        self._TASKS = runtime.tasks
+        self._TASKS_EXECUTOR = runtime.executor
+        self._ARTIFACTS = runtime.artifact_store
+        self._MUTEX = runtime.mutex_runner
+        self._TTS_BACKEND = runtime.tts_pipeline._backend
+        self._TASK_EXECUTOR = runtime.thread_pool
+
+    # --- 查询 ----------------------------------------------------------
+    def _query_task(self, task_id: str) -> dict:
+        return self._runtime.query_task(task_id)
+
+    def _query_tasks(self, task_ids: list[str]) -> list[dict]:
+        return self._runtime.query_tasks(task_ids)
+
+    # --- 执行入口 ------------------------------------------------------
+    async def hard_tts_work(self, task_id: str, raw_body: bytes) -> str | None:
+        return await self._runtime.hard_tts_work(task_id, raw_body)
+
+    def _hard_tts_work_blocking(self, task_id: str, raw_body: bytes) -> str | None:
+        return self._MUTEX.run_blocking(task_id, raw_body)
+
+    def _run_tts_task(self, task_id: str, raw_body: bytes) -> str:
+        return self._runtime.tts_pipeline.execute(task_id, raw_body)
+
+    def _validate_tts_audio_quality(
+        self, wav_path: str, text: str, ceiling_sec: float | None = None
+    ) -> dict:
+        from tts_quality import assess_wav_file
+
+        return assess_wav_file(wav_path, text, ceiling_sec=ceiling_sec)
+
+    # --- 产物与清理 ----------------------------------------------------
+    def _artifact_path(self, path: Path) -> Path:
+        return self._ARTIFACTS.resolve_download_path(path)
+
+    def _download_path(self, file_name: str) -> Path:
+        return self._ARTIFACTS.resolve_download_opus(file_name)
+
+    def _cleanup_once(self) -> float:
+        return self._ARTIFACTS.cleanup_once()
+
+    def delete_artifacts(self, task_id: str):
+        return self._isolated.app.state.delete_artifacts(task_id)
+
+    def download_artifact(self, file_name: str):
+        return self._isolated.app.state.download_artifact(file_name)
+
+    async def proxy_start_tts(self, request, task_id: str):
+        return await self._isolated.app.state.proxy_start_tts(request, task_id)
+
+
+@pytest.fixture()
+def isolated_main(isolated_runtime) -> _MainProxy:
+    """兼容旧测试的 `main` 视图，绑定到当前用例独享的 runtime。"""
+    return _MainProxy(isolated_runtime)

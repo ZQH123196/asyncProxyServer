@@ -8,6 +8,12 @@ import wave
 import pytest
 
 from tts_backends import TtsBackendError
+from tts_pipeline import TtsPipeline
+from tts_quality import (
+    TtsQualityError,
+    assess_wav_file,
+    strip_quality_ceiling,
+)
 
 
 def _tiny_wav() -> bytes:
@@ -31,34 +37,95 @@ def _wav_of_seconds(seconds: float, sample_rate: int = 16000) -> bytes:
 
 
 class RecordingBackend:
-    def __init__(self, name: str = "sglang", *, wav_bytes: bytes = b"", max_attempts: int = 1, error: Exception | None = None):
+    def __init__(
+        self,
+        name: str = "sglang",
+        *,
+        wav_bytes: bytes = b"",
+        max_attempts: int = 1,
+        error: Exception | None = None,
+    ):
         self.name = name
         self.max_attempts = max_attempts
         self.wav_bytes = wav_bytes
         self.error = error
-        self.calls: list[tuple[dict, bytes]] = []
+        self.calls: list[bytes] = []
 
-    def generate(self, body_json, raw_body):
-        self.calls.append((body_json, raw_body))
+    def generate(self, raw_body):
+        self.calls.append(raw_body)
         if self.error is not None:
             raise self.error
         return self.wav_bytes
 
+    def close(self):
+        pass
 
-def test_run_tts_task_passes_every_model_raw_body_through_without_routing(isolated_main, monkeypatch):
-    main = isolated_main
-    wav_bytes = _tiny_wav()
-    encoded: list[str] = []
 
-    def fake_encode(wav_path, opus_path):
-        assert open(wav_path, "rb").read() == wav_bytes
+class _FakeStore:
+    """最小产物存储假实现：只记录读写调用，不落盘。"""
+
+    def __init__(self, tmp_path):
+        self.root = tmp_path
+        self.written_text: list[tuple[str, str]] = []
+        self.written_wav: list[tuple[str, bytes]] = []
+        self.encoded: list[tuple[str, str]] = []
+
+    def write_input_text(self, task_id: str, text: str):
+        self.written_text.append((task_id, text))
+        path = self.root / f"{task_id}.txt"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def write_wav(self, task_id: str, audio_content: bytes):
+        self.written_wav.append((task_id, audio_content))
+        path = self.root / f"{task_id}.wav"
+        path.write_bytes(audio_content)
+        return path
+
+    def wav_path(self, task_id: str):
+        return self.root / f"{task_id}.wav"
+
+    def opus_path(self, task_id: str):
+        return self.root / f"{task_id}.opus"
+
+    @staticmethod
+    def download_url(opus_name: str):
+        return f"/download/{opus_name}"
+
+
+def _pipeline(tmp_path, backend, *, assess=None, encode=None):
+    import threading
+
+    store = _FakeStore(tmp_path)
+    pipeline = TtsPipeline(
+        backend=backend,
+        artifact_store=store,
+        encode_semaphore=threading.Semaphore(2),
+        opus_compression_level=5,
+        assess_wav=assess,
+        encode=encode,
+    )
+    return pipeline, store
+
+
+def _fake_encoder(opus_paths: list[str]):
+    def fake_encode(wav_path: str, opus_path: str) -> None:
         with open(opus_path, "wb") as stream:
             stream.write(b"OggS-fake-opus")
-        encoded.append(opus_path)
+        opus_paths.append(opus_path)
 
-    monkeypatch.setattr(main, "_encode_opus", fake_encode)
+    return fake_encode
+
+
+def test_pipeline_passes_every_model_raw_body_through_without_routing(tmp_path):
+    wav_bytes = _tiny_wav()
+    encoded: list[str] = []
     backend = RecordingBackend(wav_bytes=wav_bytes)
-    monkeypatch.setattr(main, "_TTS_BACKEND", backend)
+    pipeline, store = _pipeline(
+        tmp_path,
+        backend,
+        encode=_fake_encoder(encoded),
+    )
 
     cases = [
         "MOSS-TTS-v1.5",
@@ -73,48 +140,45 @@ def test_run_tts_task_passes_every_model_raw_body_through_without_routing(isolat
             body["model"] = model
         raw_body = json.dumps(body, ensure_ascii=False).encode()
         task_id = f"t-passthrough-{index}"
-        before = len(backend.calls)
-        result = main._run_tts_task(task_id, raw_body)
+
+        result = pipeline.execute(task_id, raw_body)
 
         assert result == f"/download/{task_id}.opus"
-        assert len(backend.calls) == before + 1
-        passed_body, passed_raw = backend.calls[-1]
-        assert passed_body == body
-        assert passed_raw == raw_body
+        assert backend.calls[-1] == raw_body
     assert len(encoded) == len(cases)
 
 
-def test_run_tts_task_respects_backend_max_attempts_without_duplicate_synthesis(isolated_main, monkeypatch):
-    main = isolated_main
+def test_pipeline_respects_backend_max_attempts_without_duplicate_synthesis(tmp_path):
     backend = RecordingBackend(
         max_attempts=1,
         error=TtsBackendError("upstream timeout", "tts_upstream_timeout"),
     )
-    monkeypatch.setattr(main, "_TTS_BACKEND", backend)
+    pipeline, _ = _pipeline(tmp_path, backend)
 
-    with pytest.raises(RuntimeError, match="连续 1 次失败"):
-        main._run_tts_task(
+    with pytest.raises(RuntimeError, match="连续 1 次失败") as ctx:
+        pipeline.execute(
             "t-single-attempt",
             json.dumps({"model": "ZONOS3-Mini", "input": "你好", "language": "Chinese"}).encode(),
         )
 
-    assert len(backend.calls) == 1
+    assert isinstance(ctx.value, TtsQualityError)
+    assert backend.calls and len(backend.calls) == 1
 
 
-def test_backend_error_code_reaches_task_record(isolated_main, monkeypatch):
-    main = isolated_main
+def test_backend_error_code_reaches_task_record(isolated_runtime, monkeypatch):
+    runtime = isolated_runtime.runtime
     backend = RecordingBackend(
         max_attempts=1,
         error=TtsBackendError("upstream timeout", "tts_upstream_timeout"),
     )
-    monkeypatch.setattr(main, "_TTS_BACKEND", backend)
+    monkeypatch.setattr(runtime.tts_pipeline, "_backend", backend)
 
     async def scenario():
-        await main._TASKS_EXECUTOR.submit(
+        await runtime.executor.submit(
             "t-error-code",
             json.dumps({"model": "Ming-3.0-tts-0.5B", "input": "你好", "language": "Chinese"}).encode(),
         )
-        return await main._TASKS_EXECUTOR.wait("t-error-code")
+        return await runtime.executor.wait("t-error-code")
 
     record = asyncio.run(scenario())
 
@@ -122,25 +186,94 @@ def test_backend_error_code_reaches_task_record(isolated_main, monkeypatch):
     assert record.error_code == "tts_upstream_timeout"
 
 
-def test_run_tts_task_strips_quality_ceiling_sec_before_upstream(isolated_main, monkeypatch):
-    main = isolated_main
+def test_unmapped_quality_reason_keeps_runtime_error_code_in_task_record(isolated_runtime, monkeypatch):
+    runtime = isolated_runtime.runtime
+    backend = RecordingBackend(wav_bytes=_tiny_wav(), max_attempts=1)
+    monkeypatch.setattr(runtime.tts_pipeline, "_backend", backend)
+    monkeypatch.setattr(
+        runtime.tts_pipeline,
+        "_assess_wav",
+        lambda wav_path, text, ceiling_sec=None: {
+            "passed": False,
+            "diag": "原文无有效字符，无法校验",
+            "reason": "invalid_content",
+        },
+    )
+
+    async def scenario():
+        await runtime.executor.submit(
+            "t-quality-unmapped",
+            json.dumps({"input": "你好"}).encode(),
+        )
+        return await runtime.executor.wait("t-quality-unmapped")
+
+    record = asyncio.run(scenario())
+
+    assert record.status == "failed"
+    assert record.error_code == "RuntimeError"
+
+
+def test_plain_exception_keeps_runtime_error_code_in_task_record(isolated_runtime, monkeypatch):
+    runtime = isolated_runtime.runtime
+    backend = RecordingBackend(
+        max_attempts=1,
+        error=ValueError("bad upstream payload"),
+    )
+    monkeypatch.setattr(runtime.tts_pipeline, "_backend", backend)
+
+    async def scenario():
+        await runtime.executor.submit(
+            "t-plain-error",
+            json.dumps({"input": "你好"}).encode(),
+        )
+        return await runtime.executor.wait("t-plain-error")
+
+    record = asyncio.run(scenario())
+
+    assert record.status == "failed"
+    assert record.error_code == "RuntimeError"
+
+
+def test_strip_quality_ceiling_preserves_bytes_and_removes_field():
+    with_field = {
+        "model": "MOSS-TTS-v1.5",
+        "input": "力量167，敏捷120",
+        "language": "Chinese",
+        "max_new_tokens": 751,
+        "quality_ceiling_sec": 60.08,
+    }
+    raw_body = json.dumps(with_field, ensure_ascii=False).encode()
+
+    parsed = strip_quality_ceiling(raw_body)
+
+    expected = {key: value for key, value in with_field.items() if key != "quality_ceiling_sec"}
+    assert parsed.input_text == "力量167，敏捷120"
+    assert parsed.ceiling_sec == 60.08
+    assert json.loads(parsed.upstream_raw_body) == expected
+    assert b"quality_ceiling_sec" not in parsed.upstream_raw_body
+    assert "力量167，敏捷120".encode("utf-8") in parsed.upstream_raw_body
+
+    without_field = json.dumps({"input": "你好", "model": "任意"}, ensure_ascii=False).encode()
+    passthrough = strip_quality_ceiling(without_field)
+    assert passthrough.ceiling_sec is None
+    assert passthrough.upstream_raw_body is without_field
+
+
+def test_pipeline_strips_quality_ceiling_sec_before_upstream(tmp_path):
     wav_bytes = _tiny_wav()
-
-    def fake_encode(wav_path, opus_path):
-        with open(opus_path, "wb") as stream:
-            stream.write(b"OggS-fake-opus")
-
-    monkeypatch.setattr(main, "_encode_opus", fake_encode)
     backend = RecordingBackend(wav_bytes=wav_bytes)
-    monkeypatch.setattr(main, "_TTS_BACKEND", backend)
     quality_calls: list[tuple[str, float | None]] = []
 
     def fake_validate(wav_path, text, ceiling_sec=None):
         quality_calls.append((text, ceiling_sec))
         return {"passed": True, "diag": "正常", "reason": "normal"}
 
-    monkeypatch.setattr(main, "_validate_tts_audio_quality", fake_validate)
-
+    pipeline, _ = _pipeline(
+        tmp_path,
+        backend,
+        assess=fake_validate,
+        encode=_fake_encoder([]),
+    )
     body = {
         "model": "MOSS-TTS-v1.5",
         "input": "力量167，敏捷120",
@@ -149,26 +282,25 @@ def test_run_tts_task_strips_quality_ceiling_sec_before_upstream(isolated_main, 
         "quality_ceiling_sec": 60.08,
     }
     raw_body = json.dumps(body, ensure_ascii=False).encode()
-    result = main._run_tts_task("t-ceiling-field", raw_body)
+
+    result = pipeline.execute("t-ceiling-field", raw_body)
 
     assert result == "/download/t-ceiling-field.opus"
-    passed_body, passed_raw = backend.calls[-1]
+    passed_raw = backend.calls[-1]
     expected = {key: value for key, value in body.items() if key != "quality_ceiling_sec"}
-    assert passed_body == expected
-    assert "quality_ceiling_sec" not in passed_body
     assert json.loads(passed_raw) == expected
     assert b"quality_ceiling_sec" not in passed_raw
     assert "力量167，敏捷120".encode("utf-8") in passed_raw
     assert quality_calls == [("力量167，敏捷120", 60.08)]
 
 
-def test_quality_failure_error_code_reaches_task_record(isolated_main, monkeypatch):
-    main = isolated_main
+def test_quality_failure_error_code_reaches_task_record(isolated_runtime, monkeypatch):
+    runtime = isolated_runtime.runtime
     backend = RecordingBackend(wav_bytes=_tiny_wav(), max_attempts=1)
-    monkeypatch.setattr(main, "_TTS_BACKEND", backend)
+    monkeypatch.setattr(runtime.tts_pipeline, "_backend", backend)
     monkeypatch.setattr(
-        main,
-        "_validate_tts_audio_quality",
+        runtime.tts_pipeline,
+        "_assess_wav",
         lambda wav_path, text, ceiling_sec=None: {
             "passed": False,
             "diag": "达到上限/未自然收尾",
@@ -177,7 +309,7 @@ def test_quality_failure_error_code_reaches_task_record(isolated_main, monkeypat
     )
 
     async def scenario():
-        await main._TASKS_EXECUTOR.submit(
+        await runtime.executor.submit(
             "t-quality-ceiling",
             json.dumps(
                 {
@@ -188,7 +320,7 @@ def test_quality_failure_error_code_reaches_task_record(isolated_main, monkeypat
                 }
             ).encode(),
         )
-        return await main._TASKS_EXECUTOR.wait("t-quality-ceiling")
+        return await runtime.executor.wait("t-quality-ceiling")
 
     record = asyncio.run(scenario())
 
@@ -197,15 +329,12 @@ def test_quality_failure_error_code_reaches_task_record(isolated_main, monkeypat
     assert "达到上限" in record.error
 
 
-def test_validate_tts_audio_quality_enforces_rules_for_short_audio(isolated_main, tmp_path):
-    main = isolated_main
+def test_assess_wav_file_enforces_rules_for_short_audio(tmp_path):
     short_wav = tmp_path / "short.wav"
     short_wav.write_bytes(_wav_of_seconds(2.0))
 
     # 上限 ceiling_sec ≤ 3s 时触顶也必须判失败，不能被短音频免检绕过。
-    ceiling = main._validate_tts_audio_quality(
-        str(short_wav), "啊" * 4, ceiling_sec=1.0
-    )
+    ceiling = assess_wav_file(str(short_wav), "啊" * 4, ceiling_sec=1.0)
     assert ceiling["passed"] is False
     assert ceiling["reason"] == "ceiling_reached"
     assert "达到上限" in ceiling["diag"]
@@ -213,34 +342,32 @@ def test_validate_tts_audio_quality_enforces_rules_for_short_audio(isolated_main
     # 正常短文本的短音频：≤3s 只免于拉伸误判，仍须先通过空音频/上限/挤碎判断。
     short_3s = tmp_path / "short_3s.wav"
     short_3s.write_bytes(_wav_of_seconds(3.0))
-    normal_short = main._validate_tts_audio_quality(str(short_3s), "啊" * 4)
+    normal_short = assess_wav_file(str(short_3s), "啊" * 4)
     assert normal_short["passed"] is True
     assert normal_short["reason"] == "normal"
 
     # 长文本挤碎到 ≤3s 必须判失败。
     crushed_wav = tmp_path / "crushed.wav"
     crushed_wav.write_bytes(_wav_of_seconds(1.0))
-    crushed = main._validate_tts_audio_quality(str(crushed_wav), "啊" * 100)
+    crushed = assess_wav_file(str(crushed_wav), "啊" * 100)
     assert crushed["passed"] is False
     assert crushed["reason"] == "crush"
 
     # 0 秒空音频必须判失败。
     empty_wav = tmp_path / "empty.wav"
     empty_wav.write_bytes(_wav_of_seconds(0.0))
-    empty = main._validate_tts_audio_quality(str(empty_wav), "你好")
+    empty = assess_wav_file(str(empty_wav), "你好")
     assert empty["passed"] is False
     assert empty["reason"] == "empty_audio"
 
     long_wav = tmp_path / "long.wav"
     long_wav.write_bytes(_wav_of_seconds(4.0))
 
-    stretched = main._validate_tts_audio_quality(str(long_wav), "啊" * 4)
+    stretched = assess_wav_file(str(long_wav), "啊" * 4)
     assert stretched["passed"] is False
     assert stretched["reason"] == "stretch"
 
-    ceiling_long = main._validate_tts_audio_quality(
-        str(long_wav), "啊" * 4, ceiling_sec=4.0
-    )
+    ceiling_long = assess_wav_file(str(long_wav), "啊" * 4, ceiling_sec=4.0)
     assert ceiling_long["passed"] is False
     assert ceiling_long["reason"] == "ceiling_reached"
     assert "达到上限" in ceiling_long["diag"]

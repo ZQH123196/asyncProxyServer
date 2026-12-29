@@ -1,6 +1,11 @@
 import pytest
 
-from tts_quality import assess_tts_audio_duration, generate_with_quality_retry
+from executor import failure_code_of
+from tts_quality import (
+    TtsQualityError,
+    assess_tts_audio_duration,
+    generate_with_quality_retry,
+)
 
 
 @pytest.mark.parametrize(
@@ -133,6 +138,38 @@ def test_retry_exhaustion_classifies_crush_quality_failure():
         generate_with_quality_retry(generate_audio, validate_audio, max_retries=1)
 
     assert ctx.value.error_code == "tts_audio_quality_crush"
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [None, "invalid_content", "empty_audio", "generation", "normal"],
+)
+def test_retry_exhaustion_unmapped_quality_reason_keeps_runtime_error_code(reason):
+    def generate_audio():
+        return b"audio"
+
+    def validate_audio(_audio):
+        return {"passed": False, "diag": "未映射原因", "reason": reason}
+
+    with pytest.raises(RuntimeError) as ctx:
+        generate_with_quality_retry(generate_audio, validate_audio, max_retries=1)
+
+    assert not isinstance(ctx.value, TtsQualityError)
+    assert failure_code_of(ctx.value) == "RuntimeError"
+
+
+def test_retry_exhaustion_plain_exception_keeps_runtime_error_code():
+    def generate_audio():
+        raise ValueError("bad wav")
+
+    def validate_audio(_audio):
+        return {"passed": True, "diag": "正常", "reason": "normal"}
+
+    with pytest.raises(RuntimeError) as ctx:
+        generate_with_quality_retry(generate_audio, validate_audio, max_retries=2)
+
+    assert not isinstance(ctx.value, TtsQualityError)
+    assert failure_code_of(ctx.value) == "RuntimeError"
 
 
 def test_retry_exhaustion_uses_last_quality_reason_for_error_code():

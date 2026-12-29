@@ -30,6 +30,7 @@ def test_submit_returns_pending_before_the_task_runs():
     """提交立刻返回待执行：任务体放行之前，提交已经返回。"""
     store = task_store.TaskStore()
     gate = threading.Event()
+
     async def blocked(task_id, payload):
         gate.wait(timeout=3)
         return "unused"
@@ -50,6 +51,7 @@ def test_submit_returns_pending_before_the_task_runs():
 
 def test_query_reports_success_with_the_runner_result():
     store = task_store.TaskStore()
+
     async def succeed(task_id, payload):
         return "opus:" + task_id
 
@@ -77,19 +79,19 @@ def test_failed_runner_puts_the_reason_into_error():
     assert "上游 500" in store.query("t1").error
 
 
-def test_failed_tts_task_reports_the_reason_without_raising(isolated_main, monkeypatch):
+def test_failed_tts_task_reports_the_reason_without_raising(isolated_runtime, monkeypatch):
     """走真实执行体：上游失败时任务写 failed，原因落进 error，不把异常抛给派发方。"""
-    main = isolated_main
+    runtime = isolated_runtime.runtime
 
     def upstream_down(*args, **kwargs):
         raise RuntimeError("上游 502")
 
-    monkeypatch.setattr(main._TTS_BACKEND.http, "post", upstream_down)
+    monkeypatch.setattr(runtime.tts_pipeline._backend.http, "post", upstream_down)
     body = b'{"input": "\xe4\xbd\xa0\xe5\xa5\xbd"}'
 
     async def scenario():
-        await main._TASKS_EXECUTOR.submit("t-fail", body)
-        return await main._TASKS_EXECUTOR.wait("t-fail")
+        await runtime.executor.submit("t-fail", body)
+        return await runtime.executor.wait("t-fail")
 
     record = _run(scenario())
 
@@ -97,27 +99,28 @@ def test_failed_tts_task_reports_the_reason_without_raising(isolated_main, monke
     assert "上游 502" in record.error
 
 
-def test_submit_endpoint_is_a_thin_shell(isolated_main, monkeypatch):
+def test_submit_endpoint_is_a_thin_shell(isolated_runtime, monkeypatch):
     """端点只解请求、调应用层、编响应：返回体取自应用层的记录。
 
     任务体换成假实现：本用例只验端点形状，不碰上游。
     """
-    main = isolated_main
+    isolated = isolated_runtime
+    runtime = isolated.runtime
     seen = []
 
     async def fake(task_id, payload):
         seen.append((task_id, payload))
         return "unused"
 
-    monkeypatch.setattr(main, "_TASKS_EXECUTOR", executor.Executor(main._TASKS, fake))
+    monkeypatch.setattr(runtime, "executor", executor.Executor(runtime.tasks, fake))
 
     class _FakeRequest:
         async def body(self):
             return b'{"input": "\xe4\xbd\xa0\xe5\xa5\xbd"}'
 
     async def scenario():
-        response = await main.proxy_start_tts(_FakeRequest(), "shell-task")
-        await main._TASKS_EXECUTOR.drain()
+        response = await isolated.app.state.proxy_start_tts(_FakeRequest(), "shell-task")
+        await runtime.executor.drain()
         return response
 
     response = _run(scenario())

@@ -1,6 +1,10 @@
+from __future__ import annotations
+
+import json
 import math
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 
 
 QualityResult = dict[str, object]
@@ -17,13 +21,40 @@ _NUMBER_RE = re.compile(r'\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?')
 
 _CN_DIGITS = "零一二三四五六七八九"
 _CN_UNITS4 = ("", "十", "百", "千")
-_CN_BIG_UNITS = ("", "万", "亿")
 
 _QUALITY_ERROR_CODES = {
     "ceiling_reached": "tts_audio_quality_ceiling_reached",
     "stretch": "tts_audio_quality_stretch",
     "crush": "tts_audio_quality_crush",
 }
+
+
+class TtsQualityError(RuntimeError):
+    """连续重试耗尽后的质检失败。error_code 是可选稳定分类。
+
+    无稳定分类时不构造本类，而回落到普通 `RuntimeError`（对外 error_code
+    仍为 `RuntimeError`），保持既有失败分类语义不变。
+    """
+
+    def __init__(self, message: str, error_code: str | None = None) -> None:
+        super().__init__(message)
+        self.error_code: str | None = error_code
+
+
+def _retry_exhausted_error(message: str, error_code: str | None) -> RuntimeError:
+    """构造重试耗尽异常：有稳定分类用专用类，否则保持普通 RuntimeError。"""
+    if error_code:
+        return TtsQualityError(message, error_code=error_code)
+    return RuntimeError(message)
+
+
+@dataclass(frozen=True)
+class TtsRequest:
+    """从原始请求体解析出的 TTS 管线输入。"""
+
+    input_text: str
+    ceiling_sec: float | None
+    upstream_raw_body: bytes
 
 
 def coerce_ceiling_sec(value: object) -> float | None:
@@ -216,6 +247,48 @@ def assess_tts_audio_duration(
     }
 
 
+def strip_quality_ceiling(raw_body: bytes) -> TtsRequest:
+    """解析请求体并剥离仅供本服务质检使用的 `quality_ceiling_sec`。
+
+    未带该字段时保持原始请求字节原样透传；带该字段时以
+    `json.dumps(..., ensure_ascii=False).encode("utf-8")` 重建不含它的请求体。
+    """
+    body_json = json.loads(raw_body)
+    input_text = body_json.get("input", "")
+    ceiling_sec = coerce_ceiling_sec(body_json.get("quality_ceiling_sec"))
+    if "quality_ceiling_sec" not in body_json:
+        return TtsRequest(
+            input_text=input_text,
+            ceiling_sec=ceiling_sec,
+            upstream_raw_body=raw_body,
+        )
+    stripped = {
+        key: value
+        for key, value in body_json.items()
+        if key != "quality_ceiling_sec"
+    }
+    return TtsRequest(
+        input_text=input_text,
+        ceiling_sec=ceiling_sec,
+        upstream_raw_body=json.dumps(stripped, ensure_ascii=False).encode("utf-8"),
+    )
+
+
+def assess_wav_file(
+    wav_path: str,
+    text: str,
+    ceiling_sec: float | None = None,
+) -> QualityResult:
+    """读取 WAV 时长并交给 `assess_tts_audio_duration` 统一裁决。
+
+    这里不做任何按时长前置放行：空音频、触顶上限、挤碎与拉伸都按同一套规则判断。
+    """
+    import soundfile as sf
+
+    duration = sf.info(wav_path).duration
+    return assess_tts_audio_duration(duration, text, ceiling_sec=ceiling_sec)
+
+
 def _quality_failure_code(quality: QualityResult) -> str | None:
     reason = quality.get("reason")
     if isinstance(reason, str):
@@ -241,13 +314,13 @@ def generate_with_quality_retry(
             if on_failure:
                 on_failure(attempt, None, exc)
             if attempt == max_retries:
-                failure = RuntimeError(
-                    f"TTS 音频生成或质量校验连续 {max_retries} 次失败: {exc}"
-                )
                 # 保留适配层声明的稳定分类，供执行器写进任务表 error_code。
-                error_code = getattr(exc, "error_code", None)
-                if isinstance(error_code, str) and error_code:
-                    failure.error_code = error_code
+                declared_code = getattr(exc, "error_code", None)
+                error_code = declared_code if isinstance(declared_code, str) and declared_code else None
+                failure = _retry_exhausted_error(
+                    f"TTS 音频生成或质量校验连续 {max_retries} 次失败: {exc}",
+                    error_code,
+                )
                 raise failure from exc
             continue
 
@@ -258,10 +331,7 @@ def generate_with_quality_retry(
             on_failure(attempt, quality, None)
         if attempt == max_retries:
             diag = quality.get("diag", "未知质量问题")
-            failure = RuntimeError(
-                f"TTS 音频质量校验连续 {max_retries} 次不合格 | {diag}"
+            raise _retry_exhausted_error(
+                f"TTS 音频质量校验连续 {max_retries} 次不合格 | {diag}",
+                _quality_failure_code(quality),
             )
-            error_code = _quality_failure_code(quality)
-            if error_code:
-                failure.error_code = error_code
-            raise failure

@@ -8,8 +8,8 @@ import threading
 import time
 
 
-def test_resubmit_while_running_does_not_leave_task_pending(isolated_main, monkeypatch):
-    main = isolated_main
+def test_resubmit_while_running_does_not_leave_task_pending(isolated_runtime, monkeypatch):
+    runtime = isolated_runtime.runtime
     gate = threading.Event()
     rounds = []
 
@@ -17,19 +17,19 @@ def test_resubmit_while_running_does_not_leave_task_pending(isolated_main, monke
         rounds.append(raw_body)
         if len(rounds) == 1:
             gate.wait(timeout=3)
-        main._TASKS.finish(task_id, "done")
+        runtime.tasks.finish(task_id, "done")
 
-    monkeypatch.setattr(main, "_run_tts_task", work)
-    main._TASKS.submit("dup", payload=b'{"v":0}')
+    monkeypatch.setattr(runtime.tts_pipeline, "execute", work)
+    runtime.tasks.submit("dup", payload=b'{"v":0}')
 
-    first = threading.Thread(target=main._hard_tts_work_blocking, args=("dup", b'{"v":1}'))
+    first = threading.Thread(target=runtime.mutex_runner.run_blocking, args=("dup", b'{"v":1}'))
     first.start()
     time.sleep(0.1)
     # 模拟第二次提交：接口把任务重置为 pending，并派发第二个执行体
-    main._TASKS.submit("dup", payload=b'{"v":2}')
-    main._hard_tts_work_blocking("dup", b'{"v":2}')
+    runtime.tasks.submit("dup", payload=b'{"v":2}')
+    runtime.mutex_runner.run_blocking("dup", b'{"v":2}')
     gate.set()
     first.join(timeout=5)
 
-    assert main._query_task("dup")["status"] == "success"
+    assert runtime.query_task("dup")["status"] == "success"
     assert len(rounds) == 2

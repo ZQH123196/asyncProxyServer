@@ -34,5 +34,5 @@ testpaths = ["test"]
 python_files = ["test_*.py"]
 markers = [
     "ws: 走真 WebSocket 回环连接，属慢测试（真 socket 往返）",
-    "main_subprocess: 起子进程跑 main；main 的导入期副作用不可逆，不污染同进程其他用例",
+    "main_subprocess: 起子进程校验 main 导入期零副作用，隔离进程环境与模块导入缓存",
 ]
