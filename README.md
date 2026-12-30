@@ -17,7 +17,25 @@
 
 - 请求体按提交时的原始字节原样 `POST SGLANG_URL`；调用方负责模型名、语言与采样参数等请求内容。
 - 单段文本，不切段、不改写 `references` 或 `language`；分段由调用方负责。
-- 上游只认一个地址：`SGLANG_URL`；本地开发替代服务也需提供与该端点一致的协议与端口。
+- 语音生成请求上游只认一个地址：`SGLANG_URL`；本地开发替代服务也需提供与该端点一致的协议与端口。
+
+### 音色管理 HTTP 透传
+
+除 `/v1/audio/speech` 生成任务外，本服务还以普通 HTTP 路由原样透传上游的持久化音色管理接口；
+上游基址取 `SGLANG_BASE_URL`，未显式配置时自动从 `SGLANG_URL` 推导 origin（`scheme://netloc`，去掉路径与末尾斜杠）。
+这三条路由不经过后台任务表，也不改动 `/ws` 长连接池与 `ws_operations.py`。
+
+| 路由 | 透传行为 |
+|---|---|
+| `GET /v1/audio/voices` | 原样透传 query string（如 `?names_only=true`）与请求方法到 `<SGLANG_BASE_URL>/v1/audio/voices`，原样返回上游状态码、响应体与 `Content-Type` |
+| `POST /v1/audio/voices` | 原样读取并转发原始请求体与 `Content-Type`（保留 `multipart/form-data; boundary=...` 与原始音频字节，不做二次编解码/压损，容许 ≥11 MiB 上传体），原样返回上游状态码（含 `200`/`400`/`413`/`422`）与响应体 |
+| `DELETE /v1/audio/voices/{name}` | 对合法 `name` 按路径段安全编码（仅编码 `/`、空格、非 ASCII 等特殊字符，`v-abc.def` / `Narrator_01` 等合法名原样到达上游）后转发到 `<SGLANG_BASE_URL>/v1/audio/voices/{encoded}`，原样返回上游状态码（含 `200`/`404`）与响应体；`.`、`..` 或任何解码后等于 `.`/`..` 的路径段会在转发前拒绝并返回 `400` 结构化 JSON，不发起上游请求 |
+
+3 条路由复用应用运行期内共享的 `requests.Session` 连接池，连接与读取超时分离（上传读取超时放宽），
+转发时不跟随重定向（`allow_redirects=False`），上游 3xx 状态码与响应体原样返回。
+上游超时返回 `504`、上游连接失败或其它请求异常返回 `502`、危险音色名返回 `400`，响应体为结构化 JSON：
+`{"error": {"message": "...", "type": "...", "code": "..."}}`（对应 `code` 为 `upstream_timeout` / `upstream_unavailable` / `invalid_voice_name`），
+不把未捕获堆栈暴露为裸 `500`，也不把上传音频写入磁盘或日志。
 
 ### 质量校验与可选时长上限
 
@@ -106,6 +124,7 @@ JSON 帧头长度硬上限为 64 KiB（`MAX_HEADER_BYTES`），超限同样按 `
 |---|---|---|
 | `HOST` / `PORT` | `0.0.0.0` / `6006` | 监听地址 |
 | `SGLANG_URL` | `http://localhost:8000/v1/audio/speech` | 上游 SGLang-Omni 语音端点，必须写完整 http(s) 地址 |
+| `SGLANG_BASE_URL` | 从 `SGLANG_URL` 自动推导 origin | 可选：音色管理接口透传上游基址（如 `http://localhost:8000`），必须为完整 http(s) 地址且不能带 query/fragment；末尾斜杠自动归一化 |
 | `SGLANG_TIMEOUT_SECONDS` | `3600` | 上游单次 HTTP 超时（秒） |
 | `SGLANG_MAX_ATTEMPTS` | `3` | 上游生成+质检最大尝试次数（含首次） |
 | `SGLANG_CEILING_MAX_ATTEMPTS` | `2` | `ceiling_reached` 质检失败的独立总尝试上限（含首次） |
@@ -117,7 +136,7 @@ JSON 帧头长度硬上限为 64 KiB（`MAX_HEADER_BYTES`），超限同样按 `
 | `RETENTION_MAX_SECONDS` | `1800` | 保留时间上限（秒），在 `DISK_USAGE_START` 处生效 |
 | `SUCCESS_TTL_SECONDS` | `3600` | 成功产物固定时间 TTL 兜底（秒）：超过即清理，不依赖磁盘压力 |
 
-已用率按小数写（`0.9`，不是 `90`）。六个值在启动期校验，非法即拒绝启动。`SGLANG_URL` 形态、`SGLANG_TIMEOUT_SECONDS`、`SGLANG_MAX_ATTEMPTS`、`SGLANG_CEILING_MAX_ATTEMPTS`、`MAX_CONCURRENT_TASKS` 与 `PORT` 同样在启动期校验，非法即拒绝启动。旧版遗留的 `WIN_AI_URL` / `MING_*` / `ZONOS3_*` 环境变量不再读取也不校验。
+已用率按小数写（`0.9`，不是 `90`）。六个值在启动期校验，非法即拒绝启动。`SGLANG_URL` 形态、`SGLANG_BASE_URL` 形态（显式设置时须为带 host 且不含 query/fragment 的 http(s) 地址；未设置时 `SGLANG_URL` 必须能推导出 origin）、`SGLANG_TIMEOUT_SECONDS`、`SGLANG_MAX_ATTEMPTS`、`SGLANG_CEILING_MAX_ATTEMPTS`、`MAX_CONCURRENT_TASKS` 与 `PORT` 同样在启动期校验，非法即拒绝启动。旧版遗留的 `WIN_AI_URL` / `MING_*` / `ZONOS3_*` 环境变量不再读取也不校验。
 
 上游并发由全局 `MAX_CONCURRENT_TASKS` 与上游容量控制，不另设信号量；不改变同一 `task_id` 互斥重跑语义。上游 HTTP 超时映射为 `tts_upstream_timeout`；429/5xx 与请求异常映射为可重试的 `tts_upstream_http_error`；400/401/403/404/405/410/422 映射为不可重试的 `tts_upstream_http_client_error`。
 
@@ -140,7 +159,7 @@ uv lock --index-url https://pypi.org/simple
 
 配置不合法或运行前置缺失时，**一次性报完所有问题**并拒绝启动，不会拖到某个 TTS 任务中途才炸：
 
-- `PORT` 范围、`SGLANG_URL` 形态，以及上游超时、尝试次数与并发上限
+- `PORT` 范围、`SGLANG_URL` 形态、`SGLANG_BASE_URL` 形态（显式设置时不含 query/fragment；未设置时从 `SGLANG_URL` 推导 origin），以及上游超时、尝试次数与并发上限
 - `AUDIO_DIR` 所在目录可创建且可写
 - ffmpeg 存在**且编译了 libopus 编码器**——否则首个任务才会失败
 - Python 版本下限
@@ -265,6 +284,7 @@ asyncProxyServer/
 ├── retention.py               磁盘用量 → 保留时间映射（纯函数）
 ├── tts_quality.py             请求字段剥离、WAV 时长质检、挤碎/拉伸检测与上限分类
 ├── tts_backends.py            原始请求体透传 SGLANG_URL 的适配层
+├── voices_proxy.py            音色管理 /v1/audio/voices HTTP 透传层（GET/POST/DELETE）
 ├── task_store.py              应用层任务表（与 alignServer 逐字节同源）
 ├── task_duration.py           服务侧时长视图：成功状态附加 audio_duration_sec
 ├── executor.py                应用层执行器（与 alignServer 逐字节同源）
@@ -288,6 +308,7 @@ asyncProxyServer/
     ├── test_tts_quality_fixtures.py 真实样本口径与上限分类回归
     ├── test_tts_pipeline.py   TtsPipeline 与质检新入口
     ├── test_tts_backends.py   透传请求与错误映射单测（全 mock）
+    ├── test_voices_http.py    音色管理 HTTP 透传、大上传体与 502/504 错误单测（全 mock）
     ├── test_backend_routing.py 不按 model 路由、重试次数与错误码单测
     ├── test_artifact_store.py 产物路径安全、删除与清理循环
     ├── test_artifacts_api.py  产物 HTTP 接口与清理策略

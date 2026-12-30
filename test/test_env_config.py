@@ -18,6 +18,7 @@ ENV_VARS = (
     "HOST",
     "PORT",
     "SGLANG_URL",
+    "SGLANG_BASE_URL",
     "SGLANG_TIMEOUT_SECONDS",
     "SGLANG_MAX_ATTEMPTS",
     "SGLANG_CEILING_MAX_ATTEMPTS",
@@ -131,6 +132,60 @@ class EnvConfigTests(unittest.TestCase):
         self.assertEqual(env.sglang_max_attempts, 3)
         self.assertEqual(env.sglang_ceiling_max_attempts, 2)
         self.assertTrue(Path(env.audio_dir).is_dir())
+
+    def test_sglang_base_url_defaults_to_origin_derived_from_sglang_url(self):
+        env = self._load()
+        self.assertEqual(env.sglang_base_url, "http://localhost:8000")
+
+        custom = self._load(
+            SGLANG_URL="https://sglang.example.com:8443/prefix/v1/audio/speech"
+        )
+        self.assertEqual(custom.sglang_base_url, "https://sglang.example.com:8443")
+
+    def test_explicit_sglang_base_url_overrides_and_normalizes_trailing_slashes(self):
+        env = self._load(SGLANG_BASE_URL="http://127.0.0.1:9000/")
+        self.assertEqual(env.sglang_base_url, "http://127.0.0.1:9000")
+
+        env = self._load(SGLANG_BASE_URL="https://sglang.internal:9443///")
+        self.assertEqual(env.sglang_base_url, "https://sglang.internal:9443")
+
+    def test_invalid_explicit_sglang_base_url_rejects_startup(self):
+        for bad in (
+            "ftp://localhost:8000",
+            "localhost:8000",
+            "http://",
+            "http://:8000",
+            "http://localhost:bad",
+            "http://[::1",
+        ):
+            with self.assertRaises(StartupConfigError) as ctx:
+                self._load(SGLANG_BASE_URL=bad)
+            self.assertIn("SGLANG_BASE_URL", "；".join(ctx.exception.problems))
+
+    def test_explicit_sglang_base_url_rejects_query_and_fragment(self):
+        for bad in (
+            "http://host:8000?x=1",
+            "http://host:8000/#frag",
+            "http://host:8000/path?x=1",
+        ):
+            with self.assertRaises(StartupConfigError) as ctx:
+                self._load(SGLANG_BASE_URL=bad)
+            joined = "；".join(ctx.exception.problems)
+            self.assertIn("SGLANG_BASE_URL", joined)
+            self.assertIn("query", joined)
+
+    def test_invalid_sglang_url_that_cannot_derive_origin_rejects_startup(self):
+        for bad in (
+            "ftp://localhost:8000/v1/audio/speech",
+            "http:///v1/audio/speech",
+            "http://:8000/v1/audio/speech",
+            "http://[::1/v1/audio/speech",
+        ):
+            with self.assertRaises(StartupConfigError) as ctx:
+                self._load(SGLANG_URL=bad)
+            joined = "；".join(ctx.exception.problems)
+            self.assertIn("SGLANG_URL", joined)
+            self.assertIn("SGLANG_BASE_URL", joined)
 
     def test_ceiling_max_attempts_is_configurable_and_validated(self):
         self.assertEqual(

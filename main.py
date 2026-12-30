@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Callable
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.requests import ClientDisconnect
 
 import executor
@@ -42,6 +42,13 @@ from log_sink import AsyncLineSink, format_event
 from task_mutex import MAX_RERUN_ROUNDS, TaskMutexRunner
 from tts_backends import build_backend
 from tts_pipeline import TtsPipeline
+from voices_proxy import (
+    InvalidVoiceName,
+    VoiceUpstreamResponse,
+    VoicesProxyConnectionError,
+    VoicesProxyTimeout,
+    build_voices_proxy,
+)
 
 SNAPSHOT_INTERVAL = 30   # 运行中任务快照打印间隔：30秒
 IDLE_HEARTBEAT_INTERVAL = 5 * 60  # 待机心跳打印间隔：5分钟
@@ -65,6 +72,7 @@ class AppRuntime:
     artifact_store: ArtifactStore
     mutex_runner: TaskMutexRunner
     tts_pipeline: TtsPipeline
+    voices_proxy: object
     executor: executor.Executor
     ws_operations: dict
     ws_endpoint: ws_endpoint.WsEndpoint
@@ -135,7 +143,10 @@ class AppRuntime:
             self.thread_pool.shutdown(wait=True)
         finally:
             try:
-                self.tts_pipeline.close()
+                try:
+                    self.tts_pipeline.close()
+                finally:
+                    self.voices_proxy.close()
             finally:
                 self.log_sink.close()
 
@@ -170,6 +181,7 @@ def create_runtime(
     )
     encode_semaphore = threading.Semaphore(env.encode_concurrency)
     resolved_backend = backend if backend is not None else build_backend(env)
+    voices_proxy = build_voices_proxy(env)
 
     def pipeline_event(event: str, **payload) -> None:
         task_id = payload.get("task_id")
@@ -255,6 +267,7 @@ def create_runtime(
         artifact_store=artifact_store,
         mutex_runner=mutex_runner,
         tts_pipeline=tts_pipeline,
+        voices_proxy=voices_proxy,
         executor=tasks_executor,
         ws_operations=operations,
         ws_endpoint=endpoint,
@@ -370,12 +383,90 @@ def create_app(runtime: AppRuntime) -> FastAPI:
         )
         return {"task_id": record.task_id, "status": record.status}
 
+    def _voice_error_response(status_code: int, code: str, message: str) -> JSONResponse:
+        return JSONResponse(
+            status_code=status_code,
+            content={"error": {"message": message, "type": code, "code": code}},
+        )
+
+    def _voice_upstream_response(upstream: VoiceUpstreamResponse) -> Response:
+        headers = {}
+        if upstream.content_type:
+            headers["Content-Type"] = upstream.content_type
+        return Response(
+            content=upstream.content,
+            status_code=upstream.status_code,
+            headers=headers,
+        )
+
+    async def _run_voices_operation(
+        operation: str, call: Callable[[], VoiceUpstreamResponse]
+    ):
+        loop = asyncio.get_running_loop()
+        try:
+            upstream = await loop.run_in_executor(runtime.thread_pool, call)
+        except VoicesProxyTimeout:
+            runtime.log_event("voices_upstream_timeout", operation=operation)
+            return _voice_error_response(
+                504, "upstream_timeout", "upstream voices service timed out"
+            )
+        except VoicesProxyConnectionError:
+            runtime.log_event("voices_upstream_unavailable", operation=operation)
+            return _voice_error_response(
+                502, "upstream_unavailable", "upstream voices service is unavailable"
+            )
+        except InvalidVoiceName:
+            runtime.log_event("voices_invalid_name", operation=operation)
+            return _voice_error_response(
+                400, "invalid_voice_name", "invalid voice name"
+            )
+        return _voice_upstream_response(upstream)
+
+    @app.get("/v1/audio/voices")
+    async def list_voices(request: Request):
+        """透传上游音色列表请求与 query string。"""
+        query = request.scope.get("query_string", b"").decode("latin-1")
+        return await _run_voices_operation(
+            "list", lambda: runtime.voices_proxy.list_voices(query)
+        )
+
+    @app.post("/v1/audio/voices")
+    async def upload_voice(request: Request):
+        """原样透传音色上传的 multipart 原始请求体与 Content-Type。"""
+        try:
+            raw_body = await request.body()
+        except ClientDisconnect:
+            runtime.log_event(
+                "voices_upload_aborted",
+                operation="upload",
+                reason="client disconnected before body received",
+            )
+            raise HTTPException(
+                status_code=499,
+                detail="client disconnected before body received",
+            )
+        content_type = request.headers.get("content-type")
+        return await _run_voices_operation(
+            "upload",
+            lambda: runtime.voices_proxy.upload_voice(raw_body, content_type),
+        )
+
+    @app.delete("/v1/audio/voices/{name}")
+    async def delete_voice(name: str):
+        """按路径段安全编码音色名后透传删除请求。"""
+        return await _run_voices_operation(
+            "delete", lambda: runtime.voices_proxy.delete_voice(name)
+        )
+
     app.router.add_websocket_route(ws_endpoint.PATH, runtime.ws_endpoint.handle)
     app.state.runtime = runtime
     app.state.artifact_store = artifacts
     app.state.proxy_start_tts = proxy_start_tts
     app.state.download_artifact = download_artifact
     app.state.delete_artifacts = delete_artifacts
+    app.state.list_voices = list_voices
+    app.state.upload_voice = upload_voice
+    app.state.delete_voice = delete_voice
     return app
 
 

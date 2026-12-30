@@ -88,11 +88,13 @@ class ServerEnv:
     encode_concurrency: int
     opus_compression_level: int
     sglang_ceiling_max_attempts: int = DEFAULT_SGLANG_CEILING_MAX_ATTEMPTS
+    sglang_base_url: str = ""
 
     def describe(self) -> list[str]:
         return [
             f"监听={self.host}:{self.port}",
             f"SGLANG_URL={self.sglang_url}",
+            f"SGLANG_BASE_URL={self.sglang_base_url}",
             f"SGLANG_TIMEOUT_SECONDS={self.sglang_timeout_seconds}",
             f"SGLANG_MAX_ATTEMPTS={self.sglang_max_attempts}",
             f"SGLANG_CEILING_MAX_ATTEMPTS={self.sglang_ceiling_max_attempts}",
@@ -197,10 +199,33 @@ def _check_writable_dir(directory: str, name: str, problems: list[str]) -> None:
         problems.append(f"{name}={directory} 不可写（音频产物要落在这里）")
 
 
+def _parse_http_url(value: str):
+    """解析 http(s) URL；scheme / host / port / IPv6 任一不合法返回 None。"""
+    try:
+        parsed = urlparse(value)
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.netloc
+            or not parsed.hostname
+        ):
+            return None
+        parsed.port
+    except ValueError:
+        return None
+    return parsed
+
+
 def _check_http_url(name: str, value: str, problems: list[str]) -> None:
-    parsed = urlparse(value)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    if _parse_http_url(value) is None:
         problems.append(f"{name}={value!r} 不是完整的 http(s) 地址")
+
+
+def derive_sglang_base_url(sglang_url: str) -> str | None:
+    """从 SGLANG_URL 推导上游 origin（scheme://netloc），去掉路径与末尾斜杠。"""
+    parsed = _parse_http_url(sglang_url)
+    if parsed is None:
+        return None
+    return f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
 
 
 def _check_ffmpeg(problems: list[str]) -> None:
@@ -284,12 +309,35 @@ def load_server_env() -> ServerEnv:
     host = _read("HOST", DEFAULT_HOST)
     port = _check_port(_read("PORT", str(DEFAULT_PORT)), problems)
     sglang_url = _read("SGLANG_URL", DEFAULT_SGLANG_URL)
+    explicit_sglang_base_url = (os.environ.get("SGLANG_BASE_URL") or "").strip()
     audio_dir = _read("AUDIO_DIR", DEFAULT_AUDIO_DIR)
 
     if not host:
         problems.append(f"HOST 为空，请检查 {ENV_FILE_HINT}")
     _check_python(problems)
     _check_http_url("SGLANG_URL", sglang_url, problems)
+    if explicit_sglang_base_url:
+        parsed_base_url = _parse_http_url(explicit_sglang_base_url)
+        if parsed_base_url is None:
+            problems.append(
+                f"SGLANG_BASE_URL={explicit_sglang_base_url!r} 不是完整的 http(s) 地址"
+            )
+        elif parsed_base_url.query or parsed_base_url.fragment:
+            problems.append(
+                f"SGLANG_BASE_URL={explicit_sglang_base_url!r} 不能包含 query 或 fragment，"
+                "请填写纯上游基址（如 http://localhost:8000）"
+            )
+        sglang_base_url = explicit_sglang_base_url.rstrip("/")
+    else:
+        derived_base_url = derive_sglang_base_url(sglang_url)
+        if derived_base_url is None:
+            problems.append(
+                f"无法从 SGLANG_URL={sglang_url!r} 推导上游基址 origin；"
+                "请修正 SGLANG_URL 或显式设置 SGLANG_BASE_URL"
+            )
+            sglang_base_url = ""
+        else:
+            sglang_base_url = derived_base_url
     _check_writable_dir(audio_dir, "AUDIO_DIR", problems)
     _check_ffmpeg(problems)
 
@@ -402,4 +450,5 @@ def load_server_env() -> ServerEnv:
             if sglang_ceiling_max_attempts is None
             else sglang_ceiling_max_attempts
         ),
+        sglang_base_url=sglang_base_url,
     )
