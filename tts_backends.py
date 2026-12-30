@@ -17,9 +17,15 @@ import requests
 from requests.adapters import HTTPAdapter
 from requests.cookies import RequestsCookieJar
 
+from tts_quality import DEFAULT_CEILING_MAX_ATTEMPTS
+
 _EXCERPT_LIMIT = 500
 DEFAULT_POOL_CONNECTIONS = 32
 DEFAULT_POOL_MAXSIZE = 1024
+NON_RETRYABLE_HTTP_STATUSES = frozenset({400, 401, 403, 404, 405, 410, 422})
+"""确定性请求级拒绝：原样重发必然同样被拒，立即失败不浪费 GPU 重试。"""
+NON_RETRYABLE_HTTP_ERROR_CODE = "tts_upstream_http_client_error"
+"""不可重试的 4xx 确定性错误码；429/5xx/超时/连接中断仍走受控重试。"""
 
 
 class _NoCookieJar(RequestsCookieJar):
@@ -56,9 +62,16 @@ def build_pooled_session(
 class TtsBackendError(RuntimeError):
     """适配层向上游任务执行体报告的错误；error_code 是稳定分类。"""
 
-    def __init__(self, message: str, error_code: str = "tts_backend_error") -> None:
+    def __init__(
+        self,
+        message: str,
+        error_code: str = "tts_backend_error",
+        *,
+        retryable: bool = True,
+    ) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.retryable = retryable
 
 
 def _response_excerpt(response: Any) -> str:
@@ -72,9 +85,16 @@ def _ensure_2xx(response: Any) -> None:
         return
     excerpt = _response_excerpt(response)
     suffix = f": {excerpt}" if excerpt else ""
+    if status in NON_RETRYABLE_HTTP_STATUSES:
+        raise TtsBackendError(
+            f"SGLANG 语音合成 返回 HTTP {status}{suffix}",
+            NON_RETRYABLE_HTTP_ERROR_CODE,
+            retryable=False,
+        )
     raise TtsBackendError(
         f"SGLANG 语音合成 返回 HTTP {status}{suffix}",
         "tts_upstream_http_error",
+        retryable=True,
     )
 
 
@@ -85,6 +105,7 @@ class SglangBackend:
     url: str
     timeout_seconds: int
     max_attempts: int
+    ceiling_max_attempts: int = DEFAULT_CEILING_MAX_ATTEMPTS
     name: str = field(default="sglang", init=False)
     http: Any = field(default_factory=build_pooled_session, repr=False, compare=False)
 
@@ -123,5 +144,8 @@ def build_backend(env: Any) -> SglangBackend:
         url=env.sglang_url,
         timeout_seconds=env.sglang_timeout_seconds,
         max_attempts=env.sglang_max_attempts,
+        ceiling_max_attempts=getattr(
+            env, "sglang_ceiling_max_attempts", DEFAULT_CEILING_MAX_ATTEMPTS
+        ),
         http=build_pooled_session(pool_maxsize=pool_maxsize),
     )

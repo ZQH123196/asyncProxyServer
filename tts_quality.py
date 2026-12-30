@@ -28,6 +28,9 @@ _QUALITY_ERROR_CODES = {
     "crush": "tts_audio_quality_crush",
 }
 
+DEFAULT_CEILING_MAX_ATTEMPTS = 2
+"""ceiling_reached 独立总尝试上限默认值（含首次）：触顶多为硬截断，盲目重跑烧 GPU。"""
+
 
 class TtsQualityError(RuntimeError):
     """连续重试耗尽后的质检失败。error_code 是可选稳定分类。
@@ -286,7 +289,8 @@ def assess_wav_file(
     import soundfile as sf
 
     duration = sf.info(wav_path).duration
-    return assess_tts_audio_duration(duration, text, ceiling_sec=ceiling_sec)
+    result = assess_tts_audio_duration(duration, text, ceiling_sec=ceiling_sec)
+    return {**result, "duration_sec": duration}
 
 
 def _quality_failure_code(quality: QualityResult) -> str | None:
@@ -301,11 +305,19 @@ def generate_with_quality_retry(
     validate_audio: Callable[[bytes], QualityResult],
     max_retries: int,
     on_failure: FailureCallback | None = None,
+    ceiling_max_retries: int = DEFAULT_CEILING_MAX_ATTEMPTS,
 ) -> tuple[bytes, QualityResult, int]:
-    """Regenerate when quality validation fails or cannot parse the audio."""
+    """Regenerate when quality validation fails or cannot parse the audio.
+
+    适配层声明 `retryable=False` 的确定性错误立即失败；`ceiling_reached` 独立受
+    `ceiling_max_retries` 限制（含首次），不耗尽通用重试次数空烧 GPU。
+    """
     if max_retries < 1:
         raise ValueError("max_retries must be at least 1")
+    if ceiling_max_retries < 1:
+        raise ValueError("ceiling_max_retries must be at least 1")
 
+    ceiling_failures = 0
     for attempt in range(1, max_retries + 1):
         try:
             audio = generate_audio()
@@ -313,12 +325,13 @@ def generate_with_quality_retry(
         except Exception as exc:
             if on_failure:
                 on_failure(attempt, None, exc)
-            if attempt == max_retries:
+            retryable = getattr(exc, "retryable", True) is not False
+            if not retryable or attempt == max_retries:
                 # 保留适配层声明的稳定分类，供执行器写进任务表 error_code。
                 declared_code = getattr(exc, "error_code", None)
                 error_code = declared_code if isinstance(declared_code, str) and declared_code else None
                 failure = _retry_exhausted_error(
-                    f"TTS 音频生成或质量校验连续 {max_retries} 次失败: {exc}",
+                    f"TTS 音频生成或质量校验连续 {attempt} 次失败: {exc}",
                     error_code,
                 )
                 raise failure from exc
@@ -329,9 +342,17 @@ def generate_with_quality_retry(
 
         if on_failure:
             on_failure(attempt, quality, None)
+        if quality.get("reason") == "ceiling_reached":
+            ceiling_failures += 1
+            if ceiling_failures >= ceiling_max_retries:
+                diag = quality.get("diag", "未知质量问题")
+                raise _retry_exhausted_error(
+                    f"TTS 音频质量校验连续 {ceiling_failures} 次不合格 | {diag}",
+                    _quality_failure_code(quality),
+                )
         if attempt == max_retries:
             diag = quality.get("diag", "未知质量问题")
             raise _retry_exhausted_error(
-                f"TTS 音频质量校验连续 {max_retries} 次不合格 | {diag}",
+                f"TTS 音频质量校验连续 {attempt} 次不合格 | {diag}",
                 _quality_failure_code(quality),
             )

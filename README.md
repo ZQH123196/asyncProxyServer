@@ -5,8 +5,9 @@
 - 提交：`POST /v1/audio/async/speech?task_id=xxx`，立即返回 `pending`，任务进后台线程池。
 - 轮询：`GET /v1/audio/async/status/{task_id}`，或批量 `POST /v1/audio/async/status/batch`。
 - 下载：成功后 `result` 是 `/download/<task_id>.opus`。`/download` 仅放行 `.opus` 产物；`.wav` 源素材与 `.txt` 文本返回 404（WS `download` 同样拒绝）。
-- 产物留存：质检通过并成功转出 `.opus` 后，中间 `.wav` 立即删除，只保留 `.opus` 与 `.txt`；转码或质检失败时保留 `.wav` 与 `.txt` 供排障。
-- 删除：`DELETE /v1/audio/async/artifacts/{task_id}` 显式删除该任务的 `.opus` / `.wav` / `.txt` 产物（`.wav` 已被预先删掉时自动跳过）。删到文件返回 200 与 `{task_id, deleted}`；文件已不存在返回 404（重复删除同样 404，不产生副作用）；非法任务号（含路径穿越）返回 400。
+- 产物留存：质检通过并成功转出非空 `.opus` 后，中间 `.wav` 立即删除，只保留 `.opus` 与 `.txt`；转码或质检失败时保留 `.wav` 与 `.txt` 供排障。若 `.opus` 为 0 字节或删 `.wav` 失败，同样保留 `.wav` 并记录结构化警告日志。
+- 删除：`DELETE /v1/audio/async/artifacts/{task_id}` 显式删除该任务的 `.opus` / `.wav` / `.txt` 产物（`.wav` 已被预先删掉时自动跳过）。删到文件返回 200 与 `{task_id, deleted}`；文件已不存在返回 404（重复删除同样 404，不产生副作用）；非法任务号（含路径穿越）返回 400；任务处于 `pending` / `running` 活跃状态返回 409 并保留文件。
+- 完成响应：任务 `success` 且质检期测得过时长时，状态查询结果附带 `audio_duration_sec`（秒），调用方可零下载判定上限；旧任务或未测时长时不附带该字段。
 
 同一套操作另有 WebSocket 入口，见下文「WebSocket 入口」。
 
@@ -24,6 +25,8 @@
 - 若音频时长 ≥ `quality_ceiling_sec` 的 95%，质检判定失败并归类为 `ceiling_reached`，诊断写“达到上限/未自然收尾”（附实测时长与上限值），不会报成“拉伸”。未到上限或未带该字段时，继续按挤碎/拉伸的每字（词）阈值判断。
 - 时长校验分母计入所有可发音内容：汉字/假名/韩文与拉丁字母沿用原口径，阿拉伯数字串按口语读音单元估计（中文按数词读法音节，英文按读法词数），含大量数字的面板段不再因漏算被判拉伸。
 - 重试耗尽后失败原因仍保留原诊断文本；若最后一次失败为质检结果，`error_code` 按原因分类为 `tts_audio_quality_ceiling_reached`、`tts_audio_quality_stretch` 或 `tts_audio_quality_crush`。上游异常自带的 `error_code` 仍优先保留。
+- 上游 HTTP 4xx 确定性请求级错误（400/401/403/404/405/410/422）归为不可重试的 `tts_upstream_http_client_error` 立即失败；429、5xx、超时与连接中断仍按 `SGLANG_MAX_ATTEMPTS` 受控重试。
+- `ceiling_reached` 使用独立总尝试上限 `SGLANG_CEILING_MAX_ATTEMPTS`（含首次，默认 2），不会耗尽普通重试次数空烧 GPU。
 
 ## 安装与启动（生产唯一入口）
 
@@ -59,9 +62,10 @@ WS 入口挂在与 HTTP 同一个应用上，路径 `/ws`，共用同一个 host
 | 操作 | 入参 | 出参 |
 |---|---|---|
 | `submit` | `meta.task_id` + 二进制体（请求体） | `{task_id, status}` |
-| `query` | `meta.task_id` | `{task_id, status, result, error}` |
+| `query` | `meta.task_id` | `{task_id, status, result, error, error_code}`；成功且时长已知时附 `audio_duration_sec` |
 | `queryBatch` | 二进制体 `{"task_ids": [...]}`（任务号在体里，不在帧头） | `{results: [...]}` |
 | `download` | `meta.path`（URL 路径，如 `/download/xx.opus`；仅 `.opus` 可下载；百分号编码由服务端解码） | 分块推送，最后一块 `end: true` |
+| `delete` | `meta.task_id` | `{task_id, deleted}`；活跃任务/不存在/非法任务号回错误帧（含 409 / 404 / 400 原因） |
 | `ping` | — | `{op: "pong"}` |
 
 请求头的形状：
@@ -72,6 +76,7 @@ WS 入口挂在与 HTTP 同一个应用上，路径 `/ws`，共用同一个 host
 
 随后紧跟 `length` 字节的二进制体；无体请求 `length` 为 0。响应可乱序，靠 `id` 关联。
 `length` 与实际载荷不符即拒收，响应 `status: "error"`、`error: "bad_frame"`，不进入业务。
+JSON 帧头长度硬上限为 64 KiB（`MAX_HEADER_BYTES`），超限同样按 `bad_frame` 拒收。
 处理函数抛异常时同样回错误帧：`status: "error"`，`error` 是可读原因 ——
 请求级拒绝（`ValueError`）用异常原文，其余只报 `internal_error`，堆栈与本机路径只进服务端日志。
 错误帧带被拒请求的 `id`，客户端据此立刻失败，不必等到超时。
@@ -103,6 +108,7 @@ WS 入口挂在与 HTTP 同一个应用上，路径 `/ws`，共用同一个 host
 | `SGLANG_URL` | `http://localhost:8000/v1/audio/speech` | 上游 SGLang-Omni 语音端点，必须写完整 http(s) 地址 |
 | `SGLANG_TIMEOUT_SECONDS` | `3600` | 上游单次 HTTP 超时（秒） |
 | `SGLANG_MAX_ATTEMPTS` | `3` | 上游生成+质检最大尝试次数（含首次） |
+| `SGLANG_CEILING_MAX_ATTEMPTS` | `2` | `ceiling_reached` 质检失败的独立总尝试上限（含首次） |
 | `AUDIO_DIR` | `static_audio` | 产物目录，启动期校验存在且可写 |
 | `DISK_USAGE_START` | `0.80` | 起压线：已用率不高于此值时按固定 TTL 兜底清理，不按压力缩短 |
 | `DISK_USAGE_LIMIT` | `0.90` | 保留时间降到下限的已用率 |
@@ -111,9 +117,9 @@ WS 入口挂在与 HTTP 同一个应用上，路径 `/ws`，共用同一个 host
 | `RETENTION_MAX_SECONDS` | `1800` | 保留时间上限（秒），在 `DISK_USAGE_START` 处生效 |
 | `SUCCESS_TTL_SECONDS` | `3600` | 成功产物固定时间 TTL 兜底（秒）：超过即清理，不依赖磁盘压力 |
 
-已用率按小数写（`0.9`，不是 `90`）。六个值在启动期校验，非法即拒绝启动。`SGLANG_URL` 形态、`SGLANG_TIMEOUT_SECONDS`、`SGLANG_MAX_ATTEMPTS`、`MAX_CONCURRENT_TASKS` 与 `PORT` 同样在启动期校验，非法即拒绝启动。旧版遗留的 `WIN_AI_URL` / `MING_*` / `ZONOS3_*` 环境变量不再读取也不校验。
+已用率按小数写（`0.9`，不是 `90`）。六个值在启动期校验，非法即拒绝启动。`SGLANG_URL` 形态、`SGLANG_TIMEOUT_SECONDS`、`SGLANG_MAX_ATTEMPTS`、`SGLANG_CEILING_MAX_ATTEMPTS`、`MAX_CONCURRENT_TASKS` 与 `PORT` 同样在启动期校验，非法即拒绝启动。旧版遗留的 `WIN_AI_URL` / `MING_*` / `ZONOS3_*` 环境变量不再读取也不校验。
 
-上游并发由全局 `MAX_CONCURRENT_TASKS` 与上游容量控制，不另设信号量；不改变同一 `task_id` 互斥重跑语义。上游 HTTP 超时映射为 `tts_upstream_timeout`，HTTP 错误与请求异常映射为 `tts_upstream_http_error`。
+上游并发由全局 `MAX_CONCURRENT_TASKS` 与上游容量控制，不另设信号量；不改变同一 `task_id` 互斥重跑语义。上游 HTTP 超时映射为 `tts_upstream_timeout`；429/5xx 与请求异常映射为可重试的 `tts_upstream_http_error`；400/401/403/404/405/410/422 映射为不可重试的 `tts_upstream_http_client_error`。
 
 ### 包源
 
@@ -197,6 +203,8 @@ uv run pytest -q
 本项目只缓存可复用产物，不承担「可恢复的产物生产」。
 重启后查询任何任务号都返回 `failed`（`result=Task not found`），不会按旧请求体重派。
 同 `task_id` 重复提交把任务重置为 `pending` 并重新派发，旧结果被清掉。
+终态（`success` / `failed`）记录按 TTL 与容量上限淘汰，活跃的 `pending` / `running` 永不淘汰；
+每次提交分配单调递增内部 generation，旧执行体迟到的终态写入自动忽略。
 
 清理策略由磁盘用量与固定 TTL 共同驱动，每 60 秒巡检一次。用量取 `AUDIO_DIR` 所在文件系统的**整体**已用率。
 
@@ -258,6 +266,7 @@ asyncProxyServer/
 ├── tts_quality.py             请求字段剥离、WAV 时长质检、挤碎/拉伸检测与上限分类
 ├── tts_backends.py            原始请求体透传 SGLANG_URL 的适配层
 ├── task_store.py              应用层任务表（与 alignServer 逐字节同源）
+├── task_duration.py           服务侧时长视图：成功状态附加 audio_duration_sec
 ├── executor.py                应用层执行器（与 alignServer 逐字节同源）
 ├── ws_endpoint.py             WS 网络层帧协议（与 alignServer 逐字节同源）
 ├── ws_operations.py           WS 操作集（与 alignServer 逐字节同源）

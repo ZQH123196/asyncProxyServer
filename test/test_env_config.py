@@ -20,6 +20,7 @@ ENV_VARS = (
     "SGLANG_URL",
     "SGLANG_TIMEOUT_SECONDS",
     "SGLANG_MAX_ATTEMPTS",
+    "SGLANG_CEILING_MAX_ATTEMPTS",
     "ZONOS3_URL",
     "ZONOS3_TIMEOUT_SECONDS",
     "ZONOS3_CONCURRENCY",
@@ -128,7 +129,18 @@ class EnvConfigTests(unittest.TestCase):
         self.assertEqual(env.sglang_url, "http://localhost:8000/v1/audio/speech")
         self.assertEqual(env.sglang_timeout_seconds, 3600)
         self.assertEqual(env.sglang_max_attempts, 3)
+        self.assertEqual(env.sglang_ceiling_max_attempts, 2)
         self.assertTrue(Path(env.audio_dir).is_dir())
+
+    def test_ceiling_max_attempts_is_configurable_and_validated(self):
+        self.assertEqual(
+            self._load(SGLANG_CEILING_MAX_ATTEMPTS="1").sglang_ceiling_max_attempts,
+            1,
+        )
+        for bad in ("0", "-1", "abc"):
+            with self.assertRaises(StartupConfigError) as ctx:
+                self._load(SGLANG_CEILING_MAX_ATTEMPTS=bad)
+            self.assertIn("SGLANG_CEILING_MAX_ATTEMPTS", "；".join(ctx.exception.problems))
 
     def test_legacy_local_backend_env_vars_are_ignored(self):
         # 旧 .env 可能仍带 WIN_AI_URL / ZONOS3_* / MING_*；透传改造后不再读取也不校验。

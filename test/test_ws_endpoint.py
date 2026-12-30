@@ -211,6 +211,35 @@ def test_truncated_frame_is_rejected_without_reaching_the_operation():
     assert messages == {("req-1", "error", "bad_frame")}
 
 
+def test_oversized_header_is_rejected_as_bad_frame_without_reaching_operation():
+    """JSON 帧头超过 64 KiB 硬上限：直接判 bad_frame，不进入业务。"""
+    handled = []
+
+    async def ping(operation_id, meta, body):
+        handled.append(operation_id)
+        return {"text": {"op": "pong"}}
+
+    oversized_header = json.dumps(
+        {
+            "v": 1,
+            "id": "req-big",
+            "op": "ping",
+            "meta": {"pad": "x" * (ws_endpoint.MAX_HEADER_BYTES + 1)},
+            "length": 0,
+        }
+    ).encode("utf-8")
+    assert len(oversized_header) > ws_endpoint.MAX_HEADER_BYTES
+
+    with Server({"ping": ping}) as server:
+        with server.connect() as client:
+            client.send(oversized_header)
+            answer = _receive_header(client)
+
+    assert handled == []
+    assert answer["status"] == "error"
+    assert answer["error"] == "bad_frame"
+
+
 def test_handler_exception_replies_an_error_frame_with_the_request_id():
     """处理函数抛异常：回错误帧并带上请求编号与可读原因，调用方不必等到超时。"""
     async def submit(operation_id, meta, body):

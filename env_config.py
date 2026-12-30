@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 from dotenv import load_dotenv
 
 from retention import RetentionPolicy
+from tts_quality import DEFAULT_CEILING_MAX_ATTEMPTS
 
 # 必须先于任何 os.environ 读取执行
 load_dotenv()
@@ -31,6 +32,7 @@ DEFAULT_PORT = 6006
 DEFAULT_SGLANG_URL = "http://localhost:8000/v1/audio/speech"
 DEFAULT_SGLANG_TIMEOUT_SECONDS = 3600
 DEFAULT_SGLANG_MAX_ATTEMPTS = 3
+DEFAULT_SGLANG_CEILING_MAX_ATTEMPTS = DEFAULT_CEILING_MAX_ATTEMPTS
 DEFAULT_AUDIO_DIR = "static_audio"
 
 # 磁盘用量驱动的保留策略。取值含义见 retention.py 的模块说明。
@@ -85,6 +87,7 @@ class ServerEnv:
     max_concurrent_tasks: int
     encode_concurrency: int
     opus_compression_level: int
+    sglang_ceiling_max_attempts: int = DEFAULT_SGLANG_CEILING_MAX_ATTEMPTS
 
     def describe(self) -> list[str]:
         return [
@@ -92,6 +95,7 @@ class ServerEnv:
             f"SGLANG_URL={self.sglang_url}",
             f"SGLANG_TIMEOUT_SECONDS={self.sglang_timeout_seconds}",
             f"SGLANG_MAX_ATTEMPTS={self.sglang_max_attempts}",
+            f"SGLANG_CEILING_MAX_ATTEMPTS={self.sglang_ceiling_max_attempts}",
             f"AUDIO_DIR={self.audio_dir}",
             f"MAX_CONCURRENT_TASKS={self.max_concurrent_tasks}",
             f"ENCODE_CONCURRENCY={self.encode_concurrency}",
@@ -341,6 +345,14 @@ def load_server_env() -> ServerEnv:
         _read("SGLANG_MAX_ATTEMPTS", str(DEFAULT_SGLANG_MAX_ATTEMPTS)),
         problems,
     )
+    sglang_ceiling_max_attempts = _parse_positive_int(
+        "SGLANG_CEILING_MAX_ATTEMPTS",
+        _read(
+            "SGLANG_CEILING_MAX_ATTEMPTS",
+            str(DEFAULT_SGLANG_CEILING_MAX_ATTEMPTS),
+        ),
+        problems,
+    )
     retention = RetentionPolicy(
         start=DEFAULT_DISK_USAGE_START if start is None else start,
         limit=DEFAULT_DISK_USAGE_LIMIT if limit is None else limit,
@@ -384,5 +396,10 @@ def load_server_env() -> ServerEnv:
             DEFAULT_OPUS_COMPRESSION_LEVEL
             if opus_compression_level is None
             else opus_compression_level
+        ),
+        sglang_ceiling_max_attempts=(
+            DEFAULT_SGLANG_CEILING_MAX_ATTEMPTS
+            if sglang_ceiling_max_attempts is None
+            else sglang_ceiling_max_attempts
         ),
     )

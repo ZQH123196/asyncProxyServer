@@ -4,6 +4,7 @@ from executor import failure_code_of
 from tts_quality import (
     TtsQualityError,
     assess_tts_audio_duration,
+    assess_wav_file,
     generate_with_quality_retry,
 )
 
@@ -189,6 +190,99 @@ def test_retry_exhaustion_uses_last_quality_reason_for_error_code():
 
     assert ctx.value.error_code == "tts_audio_quality_ceiling_reached"
     assert "达到上限" in str(ctx.value)
+
+
+def test_ceiling_reached_cap_is_independent_of_general_max_retries():
+    calls = []
+
+    def generate_audio():
+        calls.append(1)
+        return b"audio"
+
+    def validate_audio(_audio):
+        return {
+            "passed": False,
+            "diag": "达到上限/未自然收尾",
+            "reason": "ceiling_reached",
+        }
+
+    with pytest.raises(RuntimeError) as ctx:
+        generate_with_quality_retry(
+            generate_audio,
+            validate_audio,
+            max_retries=5,
+            ceiling_max_retries=2,
+        )
+
+    assert len(calls) == 2
+    assert "连续 2 次不合格" in str(ctx.value)
+    assert ctx.value.error_code == "tts_audio_quality_ceiling_reached"
+
+
+def test_ceiling_reached_cap_is_configurable():
+    calls = []
+
+    def generate_audio():
+        calls.append(1)
+        return b"audio"
+
+    def validate_audio(_audio):
+        return {
+            "passed": False,
+            "diag": "达到上限/未自然收尾",
+            "reason": "ceiling_reached",
+        }
+
+    with pytest.raises(RuntimeError):
+        generate_with_quality_retry(
+            generate_audio,
+            validate_audio,
+            max_retries=5,
+            ceiling_max_retries=1,
+        )
+
+    assert len(calls) == 1
+
+
+def test_non_retryable_backend_error_fails_fast_without_retry():
+    calls = []
+
+    class Rejected(RuntimeError):
+        error_code = "tts_upstream_http_client_error"
+        retryable = False
+
+    def generate_audio():
+        calls.append(1)
+        raise Rejected("HTTP 400")
+
+    with pytest.raises(RuntimeError) as ctx:
+        generate_with_quality_retry(
+            generate_audio,
+            lambda _audio: {"passed": True, "diag": "正常"},
+            max_retries=3,
+        )
+
+    assert len(calls) == 1
+    assert ctx.value.error_code == "tts_upstream_http_client_error"
+
+
+def test_assess_wav_file_returns_measured_duration(tmp_path):
+    import io
+    import wave
+
+    path = tmp_path / "duration.wav"
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as stream:
+        stream.setnchannels(1)
+        stream.setsampwidth(2)
+        stream.setframerate(16000)
+        stream.writeframes(b"\x00\x00" * 16000)
+    path.write_bytes(buffer.getvalue())
+
+    result = assess_wav_file(str(path), "你好")
+
+    assert result["passed"] is True
+    assert result["duration_sec"] == pytest.approx(1.0, abs=0.01)
 
 
 def test_zero_duration_is_empty_audio_not_short_bypass():

@@ -15,6 +15,7 @@ import threading
 from collections.abc import Callable
 
 from tts_quality import (
+    DEFAULT_CEILING_MAX_ATTEMPTS,
     assess_wav_file,
     generate_with_quality_retry,
     strip_quality_ceiling,
@@ -156,11 +157,15 @@ class TtsPipeline:
                 diag=quality.get("diag", "未知质量问题") if quality else "未知质量问题",
             )
 
+        ceiling_max_attempts = getattr(
+            backend, "ceiling_max_attempts", DEFAULT_CEILING_MAX_ATTEMPTS
+        )
         audio_content, quality_result, attempt = generate_with_quality_retry(
             generate_audio,
             validate_audio,
             max_retries=backend.max_attempts,
             on_failure=on_quality_failure,
+            ceiling_max_retries=ceiling_max_attempts,
         )
         self._on_event(
             "quality_check_passed",
@@ -175,24 +180,38 @@ class TtsPipeline:
             self._encode(wav_path, str(opus_path))
         opus_bytes = int(os.path.getsize(opus_path))
 
-        # 质检已通过且 .opus 已生成：立即移除中间 .wav，只保留 .opus 与 .txt。
+        # 质检已通过且 .opus 非空才移除中间 .wav，只保留 .opus 与 .txt。
         # 转码前失败时不会走到这里，.wav 与 .txt 原样保留供排障；
-        # 此处删除失败也不让已产出的任务失败，日志已记录，瞬时失败 TTL 仍会重试回收。
-        try:
-            self._artifacts.delete_wav(task_id)
-        except OSError:
-            pass
+        # 0 字节 .opus 或删除失败都保留 .wav 并记结构化警告，不让已产出的任务失败。
+        if opus_bytes <= 0:
+            self._on_event(
+                "opus_empty_keep_wav",
+                task_id=task_id,
+                opus_bytes=opus_bytes,
+            )
+        else:
+            try:
+                self._artifacts.delete_wav(task_id)
+            except OSError as error:
+                self._on_event(
+                    "wav_delete_failed",
+                    task_id=task_id,
+                    error=str(error),
+                )
 
         download_path = self._artifacts.download_url(opus_path.name)
-        self._on_event(
-            "task_done",
-            task_id=task_id,
-            status="success",
-            backend=backend_name,
-            result=opus_path.name,
-            src_bytes=len(audio_content),
-            opus_bytes=opus_bytes,
-        )
+        done_payload = {
+            "task_id": task_id,
+            "status": "success",
+            "backend": backend_name,
+            "result": opus_path.name,
+            "src_bytes": len(audio_content),
+            "opus_bytes": opus_bytes,
+        }
+        duration_sec = quality_result.get("duration_sec")
+        if isinstance(duration_sec, (int, float)) and not isinstance(duration_sec, bool):
+            done_payload["audio_duration_sec"] = float(duration_sec)
+        self._on_event("task_done", **done_payload)
         return download_path
 
 

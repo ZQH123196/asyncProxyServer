@@ -27,10 +27,16 @@ from fastapi.responses import FileResponse
 from starlette.requests import ClientDisconnect
 
 import executor
+import task_duration
 import task_store
 import ws_endpoint
 import ws_operations
-from artifact_store import ArtifactDeleteError, ArtifactStore, normalize_submit_task_id
+from artifact_store import (
+    ArtifactActiveError,
+    ArtifactDeleteError,
+    ArtifactStore,
+    normalize_submit_task_id,
+)
 from env_config import StartupConfigError, check_lockfile, load_server_env
 from log_sink import AsyncLineSink, format_event
 from task_mutex import MAX_RERUN_ROUNDS, TaskMutexRunner
@@ -153,7 +159,7 @@ def create_runtime(
             sink.write_line(line)
 
     event_sink = on_event or log_event
-    tasks = task_store.TaskStore()
+    tasks = task_duration.AudioDurationTaskStore()
     artifact_store = ArtifactStore(
         env.audio_dir,
         env.retention,
@@ -164,12 +170,21 @@ def create_runtime(
     )
     encode_semaphore = threading.Semaphore(env.encode_concurrency)
     resolved_backend = backend if backend is not None else build_backend(env)
+
+    def pipeline_event(event: str, **payload) -> None:
+        task_id = payload.get("task_id")
+        if event == "task_done" and isinstance(task_id, str):
+            duration_sec = payload.get("audio_duration_sec")
+            if duration_sec is not None:
+                tasks.record_audio_duration(task_id, duration_sec)
+        event_sink(event, **payload)
+
     tts_pipeline = TtsPipeline(
         backend=resolved_backend,
         artifact_store=artifact_store,
         encode_semaphore=encode_semaphore,
         opus_compression_level=env.opus_compression_level,
-        on_event=event_sink,
+        on_event=pipeline_event,
         assess_wav=assess_wav,
         encode=encode,
     )
@@ -210,10 +225,25 @@ def create_runtime(
             artifact_store.resolve_download_path(path)
         )
 
+    def ws_delete_artifact(task_id: str) -> list[str]:
+        try:
+            deleted = artifact_store.delete_task_artifacts(task_id)
+        except ArtifactActiveError:
+            event_sink("artifact_delete_conflict", task_id=task_id)
+            raise
+        except ValueError as error:
+            raise ValueError(f"400 Bad Request: {error}") from error
+        if not deleted:
+            event_sink("artifact_delete_missing", task_id=task_id)
+            raise ValueError("404 Not Found: artifact not found")
+        event_sink("artifact_deleted", task_id=task_id, files=deleted)
+        return deleted
+
     operations = ws_operations.build_operations(
         tasks_executor,
         ws_chunks,
         normalize_task_id=artifact_store.normalize_submit_task_id,
+        delete_artifact=ws_delete_artifact,
     )
     endpoint = ws_endpoint.WsEndpoint(operations)
 
@@ -277,6 +307,9 @@ def create_app(runtime: AppRuntime) -> FastAPI:
             raise HTTPException(status_code=400, detail="invalid task_id")
         try:
             deleted = artifacts.delete_task_artifacts(name)
+        except ArtifactActiveError:
+            runtime.log_event("artifact_delete_conflict", task_id=name)
+            raise HTTPException(status_code=409, detail="task is active")
         except ArtifactDeleteError as exc:
             raise HTTPException(
                 status_code=500,

@@ -267,7 +267,8 @@ def test_pipeline_keeps_wav_when_encoded_opus_artifact_is_missing(tmp_path):
 
 def test_pipeline_succeeds_even_if_intermediate_wav_removal_fails(tmp_path):
     backend = _Backend(_wav_of_seconds(0.5))
-    pipeline, store = _make_pipeline(tmp_path, backend)
+    events = []
+    pipeline, store = _make_pipeline(tmp_path, backend, events=events)
 
     def broken_delete(task_id):
         raise OSError("busy")
@@ -279,3 +280,33 @@ def test_pipeline_succeeds_even_if_intermediate_wav_removal_fails(tmp_path):
     assert result == "/download/t-del-fail.opus"
     assert (tmp_path / "t-del-fail.wav").exists()
     assert (tmp_path / "t-del-fail.opus").exists()
+    warnings = [payload for name, payload in events if name == "wav_delete_failed"]
+    assert warnings == [{"task_id": "t-del-fail", "error": "busy"}]
+
+
+def test_pipeline_keeps_wav_and_warns_when_encoded_opus_is_zero_bytes(tmp_path):
+    backend = _Backend(_wav_of_seconds(0.5))
+    events = []
+    pipeline, store = _make_pipeline(
+        tmp_path,
+        backend,
+        events=events,
+        encode=lambda wav, opus: open(opus, "wb").write(b""),
+    )
+    deleted = []
+    original_delete = store.delete_wav
+
+    def recording_delete(task_id):
+        deleted.append(task_id)
+        return original_delete(task_id)
+
+    store.delete_wav = recording_delete
+
+    result = pipeline.execute("t-empty-opus", b'{"input": "hi"}')
+
+    assert result == "/download/t-empty-opus.opus"
+    assert (tmp_path / "t-empty-opus.wav").exists()
+    assert (tmp_path / "t-empty-opus.opus").stat().st_size == 0
+    assert deleted == []
+    warnings = [payload for name, payload in events if name == "opus_empty_keep_wav"]
+    assert warnings == [{"task_id": "t-empty-opus", "opus_bytes": 0}]

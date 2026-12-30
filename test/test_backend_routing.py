@@ -7,7 +7,11 @@ import wave
 
 import pytest
 
-from tts_backends import TtsBackendError
+from tts_backends import (
+    NON_RETRYABLE_HTTP_ERROR_CODE,
+    SglangBackend,
+    TtsBackendError,
+)
 from tts_pipeline import TtsPipeline
 from tts_quality import (
     TtsQualityError,
@@ -241,6 +245,103 @@ def test_plain_exception_keeps_runtime_error_code_in_task_record(isolated_runtim
     assert record.error_code == "RuntimeError"
 
 
+class _FixedHttp:
+    def __init__(self, status_code: int, text: str = "upstream error") -> None:
+        self.status_code = status_code
+        self.text = text
+        self.calls = 0
+
+    def post(self, url, **kwargs):
+        self.calls += 1
+        return type(
+            "Response",
+            (),
+            {"status_code": self.status_code, "text": self.text, "content": b""},
+        )()
+
+
+def test_pipeline_does_not_retry_deterministic_4xx_upstream_error(tmp_path):
+    http = _FixedHttp(400, "bad request")
+    backend = SglangBackend(
+        url="http://sglang:8000/v1/audio/speech",
+        timeout_seconds=60,
+        max_attempts=3,
+        http=http,
+    )
+    pipeline, _ = _pipeline(tmp_path, backend)
+
+    with pytest.raises(RuntimeError) as ctx:
+        pipeline.execute("t-400", json.dumps({"input": "你好"}).encode())
+
+    assert http.calls == 1
+    assert ctx.value.error_code == NON_RETRYABLE_HTTP_ERROR_CODE
+    assert "400" in str(ctx.value)
+
+
+@pytest.mark.parametrize("status", [429, 502])
+def test_pipeline_retries_429_and_5xx_up_to_max_attempts(tmp_path, status):
+    http = _FixedHttp(status)
+    backend = SglangBackend(
+        url="http://sglang:8000/v1/audio/speech",
+        timeout_seconds=60,
+        max_attempts=3,
+        http=http,
+    )
+    pipeline, _ = _pipeline(tmp_path, backend)
+
+    with pytest.raises(RuntimeError) as ctx:
+        pipeline.execute(f"t-{status}", json.dumps({"input": "你好"}).encode())
+
+    assert http.calls == 3
+    assert ctx.value.error_code == "tts_upstream_http_error"
+
+
+def test_pipeline_caps_ceiling_reached_attempts_at_configured_limit(tmp_path):
+    backend = RecordingBackend(wav_bytes=_tiny_wav(), max_attempts=5)
+    pipeline, _ = _pipeline(
+        tmp_path,
+        backend,
+        assess=lambda wav_path, text, ceiling_sec=None: {
+            "passed": False,
+            "diag": "达到上限/未自然收尾",
+            "reason": "ceiling_reached",
+        },
+        encode=_fake_encoder([]),
+    )
+
+    with pytest.raises(RuntimeError) as ctx:
+        pipeline.execute(
+            "t-ceiling-cap",
+            json.dumps({"input": "你好", "quality_ceiling_sec": 1.0}).encode(),
+        )
+
+    assert len(backend.calls) == 2
+    assert ctx.value.error_code == "tts_audio_quality_ceiling_reached"
+
+
+def test_pipeline_ceiling_attempt_cap_can_be_configured(tmp_path):
+    backend = RecordingBackend(wav_bytes=_tiny_wav(), max_attempts=5)
+    backend.ceiling_max_attempts = 1
+    pipeline, _ = _pipeline(
+        tmp_path,
+        backend,
+        assess=lambda wav_path, text, ceiling_sec=None: {
+            "passed": False,
+            "diag": "达到上限/未自然收尾",
+            "reason": "ceiling_reached",
+        },
+        encode=_fake_encoder([]),
+    )
+
+    with pytest.raises(RuntimeError):
+        pipeline.execute(
+            "t-ceiling-one",
+            json.dumps({"input": "你好", "quality_ceiling_sec": 1.0}).encode(),
+        )
+
+    assert len(backend.calls) == 1
+
+
 def test_strip_quality_ceiling_preserves_bytes_and_removes_field():
     with_field = {
         "model": "MOSS-TTS-v1.5",
@@ -334,6 +435,37 @@ def test_quality_failure_error_code_reaches_task_record(isolated_runtime, monkey
     assert record.status == "failed"
     assert record.error_code == "tts_audio_quality_ceiling_reached"
     assert "达到上限" in record.error
+
+
+def test_completed_status_response_includes_audio_duration_sec(isolated_runtime, monkeypatch):
+    runtime = isolated_runtime.runtime
+    backend = RecordingBackend(wav_bytes=_wav_of_seconds(0.5), max_attempts=1)
+    monkeypatch.setattr(runtime.tts_pipeline, "_backend", backend)
+    monkeypatch.setattr(
+        runtime.tts_pipeline,
+        "_encode",
+        lambda wav_path, opus_path: open(opus_path, "wb").write(b"OggS"),
+    )
+
+    async def scenario():
+        await runtime.executor.submit("t-duration", json.dumps({"input": "你好"}).encode())
+        record = await asyncio.wait_for(runtime.executor.wait("t-duration"), timeout=5)
+        single = await runtime.ws_operations["query"](
+            "q-1", {"task_id": "t-duration"}, None
+        )
+        batch = await runtime.ws_operations["queryBatch"](
+            "q-2",
+            {},
+            json.dumps({"task_ids": ["t-duration"]}).encode(),
+        )
+        return record, single["text"], batch["text"]
+
+    record, single, batch = asyncio.run(scenario())
+    mapping = runtime.query_task("t-duration")
+
+    for item in (mapping, record.as_mapping(), single, batch["results"][0]):
+        assert item["status"] == "success"
+        assert item["audio_duration_sec"] == pytest.approx(0.5, abs=0.02)
 
 
 def test_assess_wav_file_enforces_rules_for_short_audio(tmp_path):

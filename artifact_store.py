@@ -47,6 +47,16 @@ class ArtifactDeleteError(OSError):
         self.file_name = file_name
 
 
+class ArtifactActiveError(ValueError):
+    """显式删除命中 pending/running 活跃任务；HTTP 映射 409，WS 错误帧带原因。"""
+
+    status_code = 409
+
+    def __init__(self, task_id: str) -> None:
+        super().__init__(f"409 Conflict: task {task_id} is active")
+        self.task_id = task_id
+
+
 @dataclass(frozen=True)
 class _Artifact:
     """一个可清理的产物文件。"""
@@ -232,11 +242,14 @@ class ArtifactStore:
     def delete_task_artifacts(self, task_id: str) -> list[str]:
         """删除一个任务的全部产物，返回按扩展名顺序删掉的清单。
 
-        非法任务号抛 ValueError（由 HTTP 层映射为 400）；单个文件删除失败
-        记日志后继续向上抛 OSError（由 HTTP 层映射为 500）。已不存在的文件
-        （例如成功任务预先删掉的 `.wav`）直接跳过，重复删除保持幂等。
+        非法任务号抛 ValueError（由 HTTP 层映射为 400）；命中 pending/running
+        活跃任务抛 ArtifactActiveError（HTTP 映射 409，保护进行中文件）；
+        单个文件删除失败记日志后继续向上抛 OSError（由 HTTP 层映射为 500）。
+        已不存在的文件（例如成功任务预先删掉的 `.wav`）直接跳过，重复删除保持幂等。
         """
         name = self.validate_strict_task_id(task_id)
+        if name in self._tasks.active_task_ids():
+            raise ArtifactActiveError(name)
         deleted: list[str] = []
         for ext in AUDIO_EXTS:
             removed = self._delete_artifact_path(self.audio_dir / f"{name}{ext}", name)
@@ -419,6 +432,7 @@ class ArtifactStore:
 __all__ = [
     "AUDIO_EXTS",
     "CLEANUP_INTERVAL_SECONDS",
+    "ArtifactActiveError",
     "ArtifactDeleteError",
     "ArtifactStore",
     "normalize_submit_task_id",

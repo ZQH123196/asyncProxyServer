@@ -51,6 +51,23 @@ def test_delete_removes_all_artifacts_for_the_task_and_keeps_others(isolated_mai
     assert other.exists()
 
 
+def test_delete_active_pending_and_running_tasks_returns_409_and_keeps_files(isolated_main):
+    main = isolated_main
+    pending_file = _write_artifact(main, "t-pending.opus")
+    running_file = _write_artifact(main, "t-running.opus")
+    main._TASKS.submit("t-pending", b"{}")
+    main._TASKS.submit("t-running", b"{}")
+    main._TASKS.mark_running("t-running")
+
+    for task_id in ("t-pending", "t-running"):
+        with pytest.raises(main.HTTPException) as exc:
+            main.delete_artifacts(task_id)
+        assert exc.value.status_code == 409
+
+    assert pending_file.exists()
+    assert running_file.exists()
+
+
 def test_delete_missing_artifacts_returns_404_idempotently(isolated_main):
     main = isolated_main
 

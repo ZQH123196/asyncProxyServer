@@ -42,6 +42,9 @@ _FAILURE_MARKERS = {
     "cleanup_error": "❌",
     "cleanup_disk_pressure": "⚠️",
     "cleanup_forced_reclaim": "⚠️",
+    "artifact_delete_conflict": "⚠️",
+    "opus_empty_keep_wav": "⚠️",
+    "wav_delete_failed": "⚠️",
     "snapshot_error": "❌",
 }
 _SUCCESS_MARKERS = {

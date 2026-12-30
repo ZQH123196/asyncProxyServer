@@ -236,49 +236,24 @@ def test_on_rerun_start_runs_only_before_relay_rounds():
 def test_resubmit_through_executor_never_writes_empty_success(isolated_runtime, monkeypatch):
     """同一 task_id 运行中经真实执行器再次提交：接力续跑，终态只写有效产物路径。
 
-    怕的是：后到执行体拿到 ALREADY_RUNNING -> None，被旧代码变成空串后写
-    finish(task_id, "")，把正在跑/排队的任务覆盖成 status=success 且 result 为空。
+    怕的是：后到提交被丢弃或写入空结果，把正在跑/排队的任务覆盖成
+    status=success 且 result 为空。
     """
     runtime = isolated_runtime.runtime
     task_id = "dup-exec"
     first_started = threading.Event()
     release_first = threading.Event()
-    late_observed = threading.Event()
     seen = []
-    finish_results = []
-    blocking_returns = []
-
-    original_begin = runtime.mutex_runner._begin
-
-    def observing_begin(tid, raw_body):
-        outcome = original_begin(tid, raw_body)
-        if not outcome:
-            late_observed.set()
-        return outcome
-
-    original_finish = runtime.tasks.finish
-
-    def recording_finish(tid, result):
-        finish_results.append((tid, result))
-        original_finish(tid, result)
-
-    original_blocking = runtime.mutex_runner.run_blocking
-
-    def recording_blocking(tid, raw_body):
-        result = original_blocking(tid, raw_body)
-        blocking_returns.append((raw_body, result))
-        return result
+    statuses = []
 
     def fake_run(tid, raw_body):
         seen.append(raw_body)
+        statuses.append(runtime.tasks.query(tid).status)
         if len(seen) == 1:
             first_started.set()
             assert release_first.wait(timeout=3)
         return f"/download/{tid}.opus"
 
-    monkeypatch.setattr(runtime.mutex_runner, "_begin", observing_begin)
-    monkeypatch.setattr(runtime.tasks, "finish", recording_finish)
-    monkeypatch.setattr(runtime.mutex_runner, "run_blocking", recording_blocking)
     monkeypatch.setattr(runtime.tts_pipeline, "execute", fake_run)
 
     async def scenario():
@@ -286,7 +261,8 @@ def test_resubmit_through_executor_never_writes_empty_success(isolated_runtime, 
         await runtime.executor.submit(task_id, b'{"v":1}')
         assert await loop.run_in_executor(None, first_started.wait, 3)
         await runtime.executor.submit(task_id, b'{"v":2}')
-        assert await loop.run_in_executor(None, late_observed.wait, 3)
+        # 运行期重提只更新排队载荷，不另起并发执行体。
+        assert runtime.query_task(task_id)["status"] == "pending"
         release_first.set()
         await asyncio.wait_for(runtime.executor.drain(), timeout=5)
 
@@ -294,40 +270,26 @@ def test_resubmit_through_executor_never_writes_empty_success(isolated_runtime, 
 
     record = runtime.query_task(task_id)
     assert seen == [b'{"v":1}', b'{"v":2}']
-    assert finish_results == [(task_id, f"/download/{task_id}.opus")]
-    assert all(result != "" for _, result in finish_results)
+    assert statuses == ["running", "running"]
     assert record["status"] == "success"
     assert record["result"].endswith(".opus")
-    assert (b'{"v":2}', None) in blocking_returns
-    assert (b'{"v":1}', f"/download/{task_id}.opus") in blocking_returns
     assert not runtime.mutex_runner.is_running(task_id)
     assert not runtime.mutex_runner.has_pending_rerun(task_id)
 
 
-def test_rerun_round_restores_running_after_concurrent_resubmit(isolated_runtime, monkeypatch):
-    """并发重提把任务状态回退到 pending 后，接力轮开头必须恢复 running。"""
+def test_generation_relay_restores_running_after_concurrent_resubmit(isolated_runtime, monkeypatch):
+    """运行中重提把任务置回 pending；旧代次收尾后接力轮恢复 running，不被旧结果覆盖。"""
     runtime = isolated_runtime.runtime
     task_id = "rerun-running"
     first_started = threading.Event()
     release_first = threading.Event()
-    rollback_done = threading.Event()
     observed_statuses = []
 
-    original_rollback = runtime.tasks.rollback_running
-
-    def recording_rollback(tid, previous):
-        original_rollback(tid, previous)
-        rollback_done.set()
-
-    monkeypatch.setattr(runtime.tasks, "rollback_running", recording_rollback)
-
     def fake_run(tid, raw_body):
-        if not observed_statuses:
-            observed_statuses.append(runtime.tasks.query(tid).status)
+        observed_statuses.append(runtime.tasks.query(tid).status)
+        if len(observed_statuses) == 1:
             first_started.set()
             assert release_first.wait(timeout=3)
-        else:
-            observed_statuses.append(runtime.tasks.query(tid).status)
         return f"/download/{tid}.opus"
 
     monkeypatch.setattr(runtime.tts_pipeline, "execute", fake_run)
@@ -338,7 +300,6 @@ def test_rerun_round_restores_running_after_concurrent_resubmit(isolated_runtime
         assert await loop.run_in_executor(None, first_started.wait, 3)
         assert runtime.query_task(task_id)["status"] == "running"
         await runtime.executor.submit(task_id, b'{"v":2}')
-        assert await loop.run_in_executor(None, rollback_done.wait, 3)
         assert runtime.query_task(task_id)["status"] == "pending"
         release_first.set()
         await asyncio.wait_for(runtime.executor.drain(), timeout=5)

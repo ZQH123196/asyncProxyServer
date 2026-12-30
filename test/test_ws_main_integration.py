@@ -188,6 +188,68 @@ def test_download_reads_a_percent_encoded_chinese_artifact(isolated_runtime):
     assert frame_header["end"] is True
 
 
+def test_ws_delete_removes_task_artifacts(isolated_runtime):
+    audio_dir = Path(isolated_runtime.runtime.artifact_store.audio_dir)
+    (audio_dir / "t-ws.wav").write_bytes(b"RIFF")
+    (audio_dir / "t-ws.opus").write_bytes(b"OggS")
+    (audio_dir / "t-ws.txt").write_text("hi", encoding="utf-8")
+
+    with _InProcessServer(isolated_runtime.app) as server:
+        with websockets.sync.client.connect(
+            f"ws://127.0.0.1:{server.port}/ws",
+            max_size=None,
+            ping_interval=None,
+            open_timeout=TEST_TIMEOUT_SECONDS,
+        ) as client:
+            _, header, _ = _call(client, "delete", {"task_id": "t-ws"})
+
+    assert header == {
+        "id": "delete",
+        "task_id": "t-ws",
+        "deleted": ["t-ws.wav", "t-ws.opus", "t-ws.txt"],
+        "length": 0,
+    }
+    assert not (audio_dir / "t-ws.wav").exists()
+    assert not (audio_dir / "t-ws.opus").exists()
+    assert not (audio_dir / "t-ws.txt").exists()
+
+
+def test_ws_delete_missing_artifacts_replies_not_found_error(isolated_runtime):
+    with _InProcessServer(isolated_runtime.app) as server:
+        with websockets.sync.client.connect(
+            f"ws://127.0.0.1:{server.port}/ws",
+            max_size=None,
+            ping_interval=None,
+            open_timeout=TEST_TIMEOUT_SECONDS,
+        ) as client:
+            _, header, _ = _call(client, "delete", {"task_id": "t-missing"})
+
+    assert header["status"] == "error"
+    assert "404" in header["error"]
+
+
+def test_ws_delete_rejects_active_task_with_409_and_keeps_files(isolated_runtime):
+    runtime = isolated_runtime.runtime
+    audio_dir = Path(runtime.artifact_store.audio_dir)
+    artifact = audio_dir / "t-active.opus"
+    artifact.write_bytes(b"OggS")
+    runtime.tasks.submit("t-active", b"{}")
+    runtime.tasks.mark_running("t-active")
+
+    with _InProcessServer(isolated_runtime.app) as server:
+        with websockets.sync.client.connect(
+            f"ws://127.0.0.1:{server.port}/ws",
+            max_size=None,
+            ping_interval=None,
+            open_timeout=TEST_TIMEOUT_SECONDS,
+        ) as client:
+            _, header, _ = _call(client, "delete", {"task_id": "t-active"})
+
+    assert header["status"] == "error"
+    assert "409" in header["error"]
+    assert artifact.exists()
+
+
 def test_submit_through_http_succeeds_and_writes_artifact(isolated_runtime, monkeypatch):
     """进程内 create_app 的 HTTP 路由与同一 runtime 绑定：提交后任务表记录 pending。"""
     runtime = isolated_runtime.runtime
