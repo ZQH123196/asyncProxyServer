@@ -22,12 +22,12 @@ def _policy():
     )
 
 
-def _store(tmp_path, *, disk_usage=None, clock=None, events=None, tasks=None):
+def _store(tmp_path, *, disk_usage=None, clock=None, events=None, tasks=None, policy=None):
     audio = tmp_path / "audio"
     audio.mkdir(exist_ok=True)
     store = ArtifactStore(
         str(audio),
-        _policy(),
+        policy or _policy(),
         tasks or TaskStore(),
         on_event=(lambda e, **p: events.append((e, p))) if events is not None else None,
         disk_usage_fn=disk_usage,
@@ -95,6 +95,90 @@ def test_write_and_delete_artifacts_in_extension_order(tmp_path):
 def test_delete_missing_returns_empty_list(tmp_path):
     store, _ = _store(tmp_path)
     assert store.delete_task_artifacts("missing") == []
+
+
+def test_delete_wav_removes_only_wav_and_keeps_opus_and_txt(tmp_path):
+    store, audio = _store(tmp_path)
+    store.write_input_text("t1", "文本")
+    store.write_wav("t1", b"RIFF")
+    store.opus_path("t1").write_bytes(b"OggS")
+
+    assert store.delete_wav("t1") is True
+
+    assert not (audio / "t1.wav").exists()
+    assert (audio / "t1.opus").exists()
+    assert (audio / "t1.txt").exists()
+    # 再删一次幂等：文件已不存在不报错
+    assert store.delete_wav("t1") is False
+
+
+def test_delete_task_artifacts_tolerates_predeleted_wav_idempotently(tmp_path):
+    store, audio = _store(tmp_path)
+    store.write_input_text("t1", "文本")
+    store.opus_path("t1").write_bytes(b"OggS")
+    assert not (audio / "t1.wav").exists()
+
+    assert store.delete_task_artifacts("t1") == ["t1.opus", "t1.txt"]
+    assert store.delete_task_artifacts("t1") == []
+
+
+def test_delete_wav_rejects_path_traversal_without_touching_outside(tmp_path):
+    store, _ = _store(tmp_path)
+    outside = tmp_path / "outside.wav"
+    outside.write_bytes(b"RIFF")
+
+    with pytest.raises(ValueError):
+        store.delete_wav("../outside")
+
+    assert outside.exists()
+
+
+def test_delete_wav_oserror_raises_artifact_delete_error(tmp_path, monkeypatch):
+    store, audio = _store(tmp_path, events=[])
+    store.write_wav("t1", b"RIFF")
+
+    def boom(path):
+        raise OSError("locked")
+
+    monkeypatch.setattr(os, "remove", boom)
+
+    with pytest.raises(ArtifactDeleteError) as ctx:
+        store.delete_wav("t1")
+    assert ctx.value.file_name == "t1.wav"
+    assert ctx.value.task_id == "t1"
+
+
+def test_cleanup_short_ttl_reclaims_success_opus_and_txt(tmp_path):
+    now = 1_700_000_000.0
+    tasks = TaskStore()
+    tasks.submit("t-old", b"{}")
+    tasks.finish("t-old", "/download/t-old.opus")
+    tasks.submit("t-fresh", b"{}")
+    tasks.finish("t-fresh", "/download/t-fresh.opus")
+
+    store, audio = _store(
+        tmp_path,
+        tasks=tasks,
+        policy=RetentionPolicy(0.80, 0.90, 0.95, 300, 1800, 60),
+        clock=lambda: now,
+        disk_usage=lambda _: (1000, 500, 500),
+    )
+    for name, age in (
+        ("t-old.opus", 61),
+        ("t-old.txt", 61),
+        ("t-fresh.opus", 59),
+        ("t-fresh.txt", 59),
+    ):
+        path = audio / name
+        path.write_bytes(b"x")
+        os.utime(path, (now - age, now - age))
+
+    store.cleanup_once()
+
+    assert not (audio / "t-old.opus").exists()
+    assert not (audio / "t-old.txt").exists()
+    assert (audio / "t-fresh.opus").exists()
+    assert (audio / "t-fresh.txt").exists()
 
 
 def test_delete_oserror_raises_artifact_delete_error(tmp_path, monkeypatch):

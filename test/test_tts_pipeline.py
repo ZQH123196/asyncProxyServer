@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import threading
 import wave
 
@@ -64,6 +65,14 @@ class _Store:
     def opus_path(self, task_id):
         return self.root / f"{task_id}.opus"
 
+    def delete_wav(self, task_id):
+        path = self.wav_path(task_id)
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            return False
+        return True
+
     @staticmethod
     def download_url(opus_name):
         return f"/download/{opus_name}"
@@ -95,6 +104,9 @@ def test_pipeline_writes_text_wav_and_returns_quoted_download_path(tmp_path):
     assert result == "/download/t-pipe.opus"
     assert store.texts == [("t-pipe", "你好")]
     assert store.wavs and store.wavs[0][1] == audio
+    assert not (tmp_path / "t-pipe.wav").exists()
+    assert (tmp_path / "t-pipe.opus").read_bytes() == b"OggS"
+    assert (tmp_path / "t-pipe.txt").read_text(encoding="utf-8") == "你好"
     assert b"quality_ceiling_sec" not in backend.calls[0]
     event_names = [name for name, _ in events]
     assert event_names == [
@@ -192,3 +204,78 @@ def test_strip_quality_ceiling_keeps_original_bytes_when_field_absent():
     parsed = strip_quality_ceiling(raw)
     assert parsed.upstream_raw_body is raw
     assert parsed.ceiling_sec is None
+
+
+def test_pipeline_keeps_wav_for_debug_when_quality_never_passes(tmp_path):
+    backend = _Backend(_wav_of_seconds(0.5))
+    backend.max_attempts = 2
+    events = []
+    pipeline, store = _make_pipeline(
+        tmp_path,
+        backend,
+        assess=lambda wav_path, text, ceiling_sec=None: {
+            "passed": False,
+            "diag": "拉伸",
+            "reason": "stretch",
+        },
+        events=events,
+    )
+
+    with pytest.raises(TtsQualityError) as ctx:
+        pipeline.execute("t-qfail", b'{"input": "hi"}')
+
+    assert ctx.value.error_code == "tts_audio_quality_stretch"
+    assert (tmp_path / "t-qfail.wav").exists()
+    assert (tmp_path / "t-qfail.txt").exists()
+    assert not (tmp_path / "t-qfail.opus").exists()
+    assert store.wavs and len(store.wavs) == 2
+
+
+def test_pipeline_keeps_wav_when_opus_encoding_fails(tmp_path):
+    backend = _Backend(_wav_of_seconds(0.5))
+    events = []
+    pipeline, store = _make_pipeline(
+        tmp_path,
+        backend,
+        events=events,
+        encode=lambda wav, opus: (_ for _ in ()).throw(RuntimeError("ffmpeg failed")),
+    )
+
+    with pytest.raises(RuntimeError, match="ffmpeg failed"):
+        pipeline.execute("t-efail", b'{"input": "hi"}')
+
+    assert (tmp_path / "t-efail.wav").exists()
+    assert (tmp_path / "t-efail.txt").exists()
+    assert store.wavs
+    assert "task_done" not in [name for name, _ in events]
+
+
+def test_pipeline_keeps_wav_when_encoded_opus_artifact_is_missing(tmp_path):
+    backend = _Backend(_wav_of_seconds(0.5))
+    pipeline, _ = _make_pipeline(
+        tmp_path,
+        backend,
+        encode=lambda wav, opus: None,
+    )
+
+    with pytest.raises(FileNotFoundError):
+        pipeline.execute("t-no-opus", b'{"input": "hi"}')
+
+    assert (tmp_path / "t-no-opus.wav").exists()
+    assert (tmp_path / "t-no-opus.txt").exists()
+
+
+def test_pipeline_succeeds_even_if_intermediate_wav_removal_fails(tmp_path):
+    backend = _Backend(_wav_of_seconds(0.5))
+    pipeline, store = _make_pipeline(tmp_path, backend)
+
+    def broken_delete(task_id):
+        raise OSError("busy")
+
+    store.delete_wav = broken_delete
+
+    result = pipeline.execute("t-del-fail", b'{"input": "hi"}')
+
+    assert result == "/download/t-del-fail.opus"
+    assert (tmp_path / "t-del-fail.wav").exists()
+    assert (tmp_path / "t-del-fail.opus").exists()

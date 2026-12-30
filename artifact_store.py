@@ -1,6 +1,7 @@
 """产物存储与磁盘清理深模块。
 
 集中管理产物目录下 `.wav` / `.opus` / `.txt` 文件的读写、删除与周期性清理。
+成功任务在转出 `.opus` 并过质检后立即删掉中间 `.wav`，只保留 `.opus` 与 `.txt`。
 显式拆分两套标识规则：
 
 - `normalize_submit_task_id`：提交入口的宽容规范化（取最后一段、剥 `.wav`
@@ -201,29 +202,46 @@ class ArtifactStore:
         """产物文件名 → 对外下载路径（含百分号编码）。"""
         return f"/download/{quote(opus_name)}"
 
+    def _delete_artifact_path(self, file_path: Path, task_id: str) -> str | None:
+        """删除单个产物文件；不存在返回 None。"""
+        try:
+            os.remove(file_path)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            self._on_event(
+                "artifact_delete_error",
+                task_id=task_id,
+                file=str(file_path),
+                error=str(exc),
+            )
+            raise ArtifactDeleteError(task_id, file_path.name, str(exc)) from exc
+        return file_path.name
+
+    def delete_wav(self, task_id: str) -> bool:
+        """删除任务已转码完成的中间 `.wav`，返回是否真的删掉了文件。
+
+        转码成功且质检通过后调用，只保留 `.opus` 与 `.txt`。路径与 `wav_path`
+        同源，写盘时已做目录边界纵深校验，沿用内部读写的宽容任务标识规则
+        （对外 HTTP 删除入口仍经 `delete_task_artifacts` 严格校验）；重复删除或
+        文件本就不存在时保持幂等，返回 False 而不报错。删除失败记日志并抛
+        `ArtifactDeleteError`（由调用方决定是否降级，瞬时失败 TTL 仍会重试回收）。
+        """
+        return self._delete_artifact_path(self.wav_path(task_id), task_id) is not None
+
     def delete_task_artifacts(self, task_id: str) -> list[str]:
         """删除一个任务的全部产物，返回按扩展名顺序删掉的清单。
 
         非法任务号抛 ValueError（由 HTTP 层映射为 400）；单个文件删除失败
-        记日志后继续向上抛 OSError（由 HTTP 层映射为 500）。
+        记日志后继续向上抛 OSError（由 HTTP 层映射为 500）。已不存在的文件
+        （例如成功任务预先删掉的 `.wav`）直接跳过，重复删除保持幂等。
         """
         name = self.validate_strict_task_id(task_id)
         deleted: list[str] = []
         for ext in AUDIO_EXTS:
-            file_path = self.audio_dir / f"{name}{ext}"
-            try:
-                os.remove(file_path)
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                self._on_event(
-                    "artifact_delete_error",
-                    task_id=name,
-                    file=str(file_path),
-                    error=str(exc),
-                )
-                raise ArtifactDeleteError(name, file_path.name, str(exc)) from exc
-            deleted.append(file_path.name)
+            removed = self._delete_artifact_path(self.audio_dir / f"{name}{ext}", name)
+            if removed is not None:
+                deleted.append(removed)
         return deleted
 
     # ------------------------------------------------------------------

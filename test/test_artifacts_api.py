@@ -60,6 +60,20 @@ def test_delete_missing_artifacts_returns_404_idempotently(isolated_main):
         assert exc.value.status_code == 404
 
 
+def test_delete_after_wav_already_removed_is_idempotent(isolated_main):
+    main = isolated_main
+    opus = _write_artifact(main, "t-clean.opus")
+    txt = _write_artifact(main, "t-clean.txt")
+
+    body = main.delete_artifacts("t-clean")
+
+    assert body == {"task_id": "t-clean", "deleted": ["t-clean.opus", "t-clean.txt"]}
+    assert not opus.exists() and not txt.exists()
+    with pytest.raises(main.HTTPException) as exc:
+        main.delete_artifacts("t-clean")
+    assert exc.value.status_code == 404
+
+
 def test_delete_rejects_path_traversal_without_touching_outside_files(isolated_main, tmp_path):
     main = isolated_main
     outside = tmp_path / "outside.opus"
@@ -111,7 +125,9 @@ def test_fixed_ttl_cleans_old_success_artifacts_even_without_disk_pressure(isola
     main._TASKS.submit("t-active", b"{}")
 
     old = _write_artifact(main, "t-old.opus", mtime=now - 3700)
+    old_txt = _write_artifact(main, "t-old.txt", mtime=now - 3700)
     fresh = _write_artifact(main, "t-fresh.opus", mtime=now - 100)
+    fresh_txt = _write_artifact(main, "t-fresh.txt", mtime=now - 100)
     failed = _write_artifact(main, "t-fail.txt", mtime=now - 3700)
     active = _write_artifact(main, "t-active.opus", mtime=now - 99999)
     monkeypatch.setattr(main._ARTIFACTS, "_disk_usage", lambda _: (1000, 500, 500))
@@ -119,7 +135,9 @@ def test_fixed_ttl_cleans_old_success_artifacts_even_without_disk_pressure(isola
     main._cleanup_once()
 
     assert not old.exists()
+    assert not old_txt.exists()
     assert fresh.exists()
+    assert fresh_txt.exists()
     assert failed.exists()
     assert active.exists()
 

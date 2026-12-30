@@ -5,7 +5,8 @@
 - 提交：`POST /v1/audio/async/speech?task_id=xxx`，立即返回 `pending`，任务进后台线程池。
 - 轮询：`GET /v1/audio/async/status/{task_id}`，或批量 `POST /v1/audio/async/status/batch`。
 - 下载：成功后 `result` 是 `/download/<task_id>.opus`。`/download` 仅放行 `.opus` 产物；`.wav` 源素材与 `.txt` 文本返回 404（WS `download` 同样拒绝）。
-- 删除：`DELETE /v1/audio/async/artifacts/{task_id}` 显式删除该任务的 `.opus` / `.wav` / `.txt` 产物。删到文件返回 200 与 `{task_id, deleted}`；文件已不存在返回 404（重复删除同样 404，不产生副作用）；非法任务号（含路径穿越）返回 400。
+- 产物留存：质检通过并成功转出 `.opus` 后，中间 `.wav` 立即删除，只保留 `.opus` 与 `.txt`；转码或质检失败时保留 `.wav` 与 `.txt` 供排障。
+- 删除：`DELETE /v1/audio/async/artifacts/{task_id}` 显式删除该任务的 `.opus` / `.wav` / `.txt` 产物（`.wav` 已被预先删掉时自动跳过）。删到文件返回 200 与 `{task_id, deleted}`；文件已不存在返回 404（重复删除同样 404，不产生副作用）；非法任务号（含路径穿越）返回 400。
 
 同一套操作另有 WebSocket 入口，见下文「WebSocket 入口」。
 
@@ -249,7 +250,7 @@ uv run pytest -q
 asyncProxyServer/
 ├── main.py                    FastAPI 薄装配层、AppRuntime/create_app() 工厂与启动入口
 ├── task_mutex.py              TaskMutexRunner：同 task_id 互斥、接力重跑与轮数封顶
-├── tts_pipeline.py            TtsPipeline：请求清洗 → 落盘 → 质检重试 → Opus 编码
+├── tts_pipeline.py            TtsPipeline：请求清洗 → 落盘 → 质检重试 → Opus 编码 → 删中间 wav
 ├── artifact_store.py          ArtifactStore：产物路径校验、读写删除与磁盘清理
 ├── env_config.py              配置与依赖锁检查
 ├── log_sink.py                日志折行渲染 + 有界队列批量落盘

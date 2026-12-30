@@ -1,4 +1,4 @@
-"""TTS 单任务执行管线：请求清洗 → 落盘 → 质检重试 → Opus 编码 → 返回下载路径。
+"""TTS 单任务执行管线：请求清洗 → 落盘 → 质检重试 → Opus 编码 → 删中间 wav → 返回下载路径。
 
 全部依赖通过构造参数注入（上游后端、产物存储、编码并发信号量、压缩级别与
 日志回调），不需要 FastAPI 或 `main` 即可驱动完整流程。
@@ -113,7 +113,7 @@ class TtsPipeline:
         )
 
     def execute(self, task_id: str, raw_body: bytes) -> str:
-        """跑一轮 TTS：生成 → 质检（带重试）→ 编码 opus，返回产物下载路径。"""
+        """跑一轮 TTS：生成 → 质检（带重试）→ 编码 opus → 删中间 wav，返回下载路径。"""
         self._on_event("task_start", task_id=task_id, status="running")
 
         parsed = strip_quality_ceiling(raw_body)
@@ -173,6 +173,15 @@ class TtsPipeline:
         opus_path = self._artifacts.opus_path(task_id)
         with self._encode_semaphore:
             self._encode(wav_path, str(opus_path))
+        opus_bytes = int(os.path.getsize(opus_path))
+
+        # 质检已通过且 .opus 已生成：立即移除中间 .wav，只保留 .opus 与 .txt。
+        # 转码前失败时不会走到这里，.wav 与 .txt 原样保留供排障；
+        # 此处删除失败也不让已产出的任务失败，日志已记录，瞬时失败 TTL 仍会重试回收。
+        try:
+            self._artifacts.delete_wav(task_id)
+        except OSError:
+            pass
 
         download_path = self._artifacts.download_url(opus_path.name)
         self._on_event(
@@ -182,7 +191,7 @@ class TtsPipeline:
             backend=backend_name,
             result=opus_path.name,
             src_bytes=len(audio_content),
-            opus_bytes=int(os.path.getsize(opus_path)),
+            opus_bytes=opus_bytes,
         )
         return download_path
 

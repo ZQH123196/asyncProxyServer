@@ -104,8 +104,9 @@ def test_ws_submit_normalizes_task_ids_and_http_ws_use_same_key(
     asyncio.run(scenario())
 
     for raw, expected in cases.items():
-        for extension in (".txt", ".wav", ".opus"):
+        for extension in (".txt", ".opus"):
             assert (audio_dir / f"{expected}{extension}").is_file()
+        assert not (audio_dir / f"{expected}.wav").exists()
         assert not (outside_dir / f"{expected}.txt").exists()
         assert not (outside_dir / f"{expected}.wav").exists()
         assert not (outside_dir / f"{expected}.opus").exists()

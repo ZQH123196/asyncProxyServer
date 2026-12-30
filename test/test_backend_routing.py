@@ -88,6 +88,13 @@ class _FakeStore:
     def opus_path(self, task_id: str):
         return self.root / f"{task_id}.opus"
 
+    def delete_wav(self, task_id: str) -> bool:
+        path = self.wav_path(task_id)
+        if not path.exists():
+            return False
+        path.unlink()
+        return True
+
     @staticmethod
     def download_url(opus_name: str):
         return f"/download/{opus_name}"
