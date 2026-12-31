@@ -149,6 +149,24 @@ class ArtifactStore:
         """最近一次清理巡检记录的磁盘状态（仅供观测，不参与判定）。"""
         return self._last_disk_state
 
+    def artifact_disk_bytes(self) -> int:
+        """统计产物目录下受管产物文件的总字节数（只读，失败返回 0）。"""
+        total = 0
+        try:
+            with os.scandir(self._audio_dir) as entries:
+                for entry in entries:
+                    _stem, ext = os.path.splitext(entry.name)
+                    if ext not in AUDIO_EXTS:
+                        continue
+                    try:
+                        if entry.is_file():
+                            total += entry.stat().st_size
+                    except OSError:
+                        continue
+        except OSError:
+            return 0
+        return total
+
     def _confine_to_audio_dir(self, name: str) -> Path:
         """纵深校验：解析后的父目录必须就是 `AUDIO_DIR` 本身。"""
         audio_root = self.audio_dir

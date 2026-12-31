@@ -8,6 +8,7 @@
 - 产物留存：质检通过并成功转出非空 `.opus` 后，中间 `.wav` 立即删除，只保留 `.opus` 与 `.txt`；转码或质检失败时保留 `.wav` 与 `.txt` 供排障。若 `.opus` 为 0 字节或删 `.wav` 失败，同样保留 `.wav` 并记录结构化警告日志。
 - 删除：`DELETE /v1/audio/async/artifacts/{task_id}` 显式删除该任务的 `.opus` / `.wav` / `.txt` 产物（`.wav` 已被预先删掉时自动跳过）。删到文件返回 200 与 `{task_id, deleted}`；文件已不存在返回 404（重复删除同样 404，不产生副作用）；非法任务号（含路径穿越）返回 400；任务处于 `pending` / `running` 活跃状态返回 409 并保留文件。
 - 完成响应：任务 `success` 且质检期测得过时长时，状态查询结果附带 `audio_duration_sec`（秒），调用方可零下载判定上限；旧任务或未测时长时不附带该字段。
+- 指标：`GET /metrics` 以 Prometheus 文本格式只读暴露进程与业务指标，采集异常不影响任务主流程。
 
 同一套操作另有 WebSocket 入口，见下文「WebSocket 入口」。
 
@@ -271,6 +272,15 @@ uv run pytest -q
 
 颜色输出已移除：进程由 pm2 托管、无 TTY，着色分支从来不会生效。
 
+## 可观测性
+
+`GET /metrics` 只读导出 Prometheus 文本格式指标，不调用上游、不写产物，也不依赖外部观测组件。
+
+- 基础指标：`process_resident_memory_bytes`、`process_uptime_seconds`、`service_requests_total{op,status}`。HTTP 请求与 WS 操作都按 `op` 累计；HTTP 状态码小于 400 记 `success`，其余记 `error`。`/metrics` 抓取本身不计数。
+- 业务指标：`async_proxy_tasks_inflight`（`pending` 与 `running` 总数）、`async_proxy_tasks_total{status}`（`success` 与 `failed` 终态累计）、`async_proxy_quality_check_failed_total`（质检结果失败与质检异常尝试累计）、`async_proxy_artifact_disk_bytes`（`AUDIO_DIR` 下 `.wav` / `.opus` / `.txt` 总字节数）。
+
+日志继续由 pm2 落盘到 `~/.pm2/logs/asyncProxyServer-out.log` 与 `~/.pm2/logs/asyncProxyServer-error.log`；仓库根 `observability.yaml` 声明抓取地址、日志路径、核心指标与告警红线，停止外部观测组件不影响本服务运行。
+
 ## 目录结构
 
 ```
@@ -281,6 +291,8 @@ asyncProxyServer/
 ├── artifact_store.py          ArtifactStore：产物路径校验、读写删除与磁盘清理
 ├── env_config.py              配置与依赖锁检查
 ├── log_sink.py                日志折行渲染 + 有界队列批量落盘
+├── metrics.py                 轻量指标计数与 Prometheus 文本格式化
+├── observability.yaml         可观测性清单：抓取、日志路径、核心指标与告警
 ├── retention.py               磁盘用量 → 保留时间映射（纯函数）
 ├── tts_quality.py             请求字段剥离、WAV 时长质检、挤碎/拉伸检测与上限分类
 ├── tts_backends.py            原始请求体透传 SGLANG_URL 的适配层
@@ -299,6 +311,7 @@ asyncProxyServer/
     ├── test_env_config.py     单测
     ├── test_log_format.py
     ├── test_log_sink.py
+    ├── test_metrics.py        /metrics 端点、业务指标与采集异常隔离
     ├── test_no_persistence.py
     ├── test_retention.py      单测
     ├── test_stuck_pending.py

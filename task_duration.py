@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import math
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import task_store
 
+TerminalStatusCallback = Callable[[str], None]
+"""终态写入成功后的回调：参数是 `success` 或 `failed`。"""
 
 @dataclass(frozen=True)
 class AudioDurationTaskRecord(task_store.TaskRecord):
@@ -30,10 +33,49 @@ class AudioDurationTaskRecord(task_store.TaskRecord):
 class AudioDurationTaskStore(task_store.TaskStore):
     """共享 TaskStore 的服务侧扩展：记录并按成功任务回传实测时长。"""
 
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(
+        self,
+        *args,
+        on_terminal: TerminalStatusCallback | None = None,
+        **kwargs,
+    ) -> None:
         super().__init__(*args, **kwargs)
+        self._on_terminal = on_terminal
         self._audio_duration_lock = threading.Lock()
         self._audio_durations: dict[str, float] = {}
+
+    def finish(self, task_id: str, result: str, generation: int | None = None) -> bool:
+        applied = super().finish(task_id, result, generation=generation)
+        if applied:
+            self._notify_terminal(task_store.SUCCESS)
+        return applied
+
+    def fail(
+        self,
+        task_id: str,
+        error: str,
+        error_code: str | None = None,
+        generation: int | None = None,
+    ) -> bool:
+        applied = super().fail(
+            task_id,
+            error,
+            error_code=error_code,
+            generation=generation,
+        )
+        if applied:
+            self._notify_terminal(task_store.FAILED)
+        return applied
+
+    def _notify_terminal(self, status: str) -> None:
+        callback = self._on_terminal
+        if callback is None:
+            return
+        try:
+            callback(status)
+        except Exception:
+            # 指标回调失败不得影响任务终态写入。
+            pass
 
     def submit(self, task_id: str, payload: object) -> int:
         generation = super().submit(task_id, payload)
@@ -87,4 +129,8 @@ class AudioDurationTaskStore(task_store.TaskStore):
         )
 
 
-__all__ = ["AudioDurationTaskRecord", "AudioDurationTaskStore"]
+__all__ = [
+    "AudioDurationTaskRecord",
+    "AudioDurationTaskStore",
+    "TerminalStatusCallback",
+]

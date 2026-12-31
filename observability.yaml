@@ -1,0 +1,71 @@
+schemaVersion: 1
+project: asyncProxyServer
+ownerBot: trans_app 负责人
+description: 本地异步 TTS 代理：异步提交、查询、下载与产物存储
+
+scrape:
+  - service: asyncProxyServer
+    url: http://127.0.0.1:6006/metrics
+    interval: 10s
+    optional: true
+
+logs:
+  - source: asyncProxyServer-out
+    path: /home/zqh/.pm2/logs/asyncProxyServer-out.log
+    format: text_or_jsonl
+  - source: asyncProxyServer-error
+    path: /home/zqh/.pm2/logs/asyncProxyServer-error.log
+    format: text_or_jsonl
+
+keyMetrics:
+  - name: async_proxy_tasks_inflight
+    label: 执行中任务数（pending 与 running）
+  - name: async_proxy_tasks_total
+    label: 任务终态累计（按 status）
+  - name: async_proxy_quality_check_failed_total
+    label: 质量校验失败累计
+  - name: async_proxy_artifact_disk_bytes
+    label: 产物目录占用字节
+  - name: service_requests_total
+    label: 服务请求累计（按 op 与 status）
+  - name: process_resident_memory_bytes
+    label: 进程 RSS 内存
+  - name: process_uptime_seconds
+    label: 进程已运行时长
+
+alerts:
+  - id: async_proxy_task_failure_rate_high
+    severity: critical
+    for: 5m
+    expr: 'sum(increase(async_proxy_tasks_total{status="failed"}[10m])) >= 3 and sum(increase(async_proxy_tasks_total{status="failed"}[10m])) / (sum(increase(async_proxy_tasks_total[10m])) + 0.000001) > 0.20'
+    summary: '10 分钟内任务失败数达到 3 且失败率超过 20%'
+  - id: async_proxy_quality_check_failures
+    severity: warning
+    for: 5m
+    expr: 'sum(increase(async_proxy_quality_check_failed_total[10m])) >= 5'
+    summary: '10 分钟内质量校验失败尝试达到 5 次，上游音频或文本可能异常'
+  - id: async_proxy_service_error_rate_high
+    severity: warning
+    for: 5m
+    expr: 'sum(increase(service_requests_total{status="error"}[10m])) / (sum(increase(service_requests_total[10m])) + 0.000001) > 0.05'
+    summary: '10 分钟内服务请求错误率超过 5%'
+  - id: async_proxy_artifact_disk_high
+    severity: warning
+    for: 5m
+    expr: 'async_proxy_artifact_disk_bytes > 10 * 1024 * 1024 * 1024'
+    summary: '产物目录占用超过 10 GiB，检查清理循环与磁盘空间'
+  - id: async_proxy_artifact_disk_critical
+    severity: critical
+    for: 3m
+    expr: 'async_proxy_artifact_disk_bytes > 30 * 1024 * 1024 * 1024'
+    summary: '产物目录占用超过 30 GiB，存在磁盘写满风险'
+  - id: async_proxy_tasks_inflight_high
+    severity: warning
+    for: 5m
+    expr: 'async_proxy_tasks_inflight > 900'
+    summary: '执行中任务数持续超过 900，接近默认并发上限 1024'
+  - id: async_proxy_memory_high
+    severity: warning
+    for: 5m
+    expr: 'process_resident_memory_bytes > 2 * 1024 * 1024 * 1024'
+    summary: 'asyncProxyServer 进程 RSS 超过 2 GiB'

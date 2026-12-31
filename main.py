@@ -39,6 +39,7 @@ from artifact_store import (
 )
 from env_config import StartupConfigError, check_lockfile, load_server_env
 from log_sink import AsyncLineSink, format_event
+from metrics import PROMETHEUS_CONTENT_TYPE, ProxyMetrics
 from task_mutex import MAX_RERUN_ROUNDS, TaskMutexRunner
 from tts_backends import build_backend
 from tts_pipeline import TtsPipeline
@@ -61,6 +62,127 @@ def _now() -> str:
     return time.strftime("%H:%M:%S")
 
 
+_HTTP_REQUEST_OPERATIONS = {
+    ("POST", "/v1/audio/async/speech"): "submit",
+    ("GET", "/v1/audio/async/status/{task_id}"): "status",
+    ("POST", "/v1/audio/async/status/batch"): "status_batch",
+    ("GET", "/download/{file_name}"): "download",
+    ("DELETE", "/v1/audio/async/artifacts/{task_id}"): "delete_artifacts",
+    ("GET", "/v1/audio/voices"): "voices_list",
+    ("POST", "/v1/audio/voices"): "voices_upload",
+    ("DELETE", "/v1/audio/voices/{name}"): "voices_delete",
+}
+
+_WS_OPERATION_NAMES = {
+    "submit": "submit",
+    "query": "status",
+    "queryBatch": "status_batch",
+    "download": "download",
+    "delete": "delete_artifacts",
+    "ping": "ping",
+}
+
+
+def _safe_record_request(metrics_registry: ProxyMetrics, op: str, status: str) -> None:
+    try:
+        metrics_registry.record_request(op, status)
+    except Exception:
+        # 指标计数失败不得影响请求与任务主流程。
+        pass
+
+
+def _http_operation(scope: dict) -> str:
+    method = scope.get("method", "")
+    route = scope.get("route")
+    route_path = getattr(route, "path", None)
+    operation = _HTTP_REQUEST_OPERATIONS.get((method, route_path))
+    if operation is not None:
+        return operation
+    path = scope.get("path", "")
+    if method == "POST" and path == "/v1/audio/async/speech":
+        return "submit"
+    if (
+        method == "GET"
+        and path.startswith("/v1/audio/async/status/")
+        and path != "/v1/audio/async/status/batch"
+        and len(path) > len("/v1/audio/async/status/")
+    ):
+        return "status"
+    if method == "POST" and path == "/v1/audio/async/status/batch":
+        return "status_batch"
+    if method == "GET" and path.startswith("/download/") and len(path) > len("/download/"):
+        return "download"
+    if (
+        method == "DELETE"
+        and path.startswith("/v1/audio/async/artifacts/")
+        and len(path) > len("/v1/audio/async/artifacts/")
+    ):
+        return "delete_artifacts"
+    if method == "GET" and path == "/v1/audio/voices":
+        return "voices_list"
+    if method == "POST" and path == "/v1/audio/voices":
+        return "voices_upload"
+    if (
+        method == "DELETE"
+        and path.startswith("/v1/audio/voices/")
+        and len(path) > len("/v1/audio/voices/")
+    ):
+        return "voices_delete"
+    return "unknown"
+
+
+class _RequestMetricsMiddleware:
+    """直接按 ASGI 消息计数 HTTP 请求，不缓存也不改写请求体。"""
+
+    def __init__(self, app, metrics_registry: ProxyMetrics) -> None:
+        self.app = app
+        self.metrics_registry = metrics_registry
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http" or scope.get("path") == "/metrics":
+            await self.app(scope, receive, send)
+            return
+
+        status_code: int | None = None
+
+        async def send_with_status(message):
+            nonlocal status_code
+            if message.get("type") == "http.response.start":
+                status_code = message.get("status")
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_status)
+        except Exception:
+            _safe_record_request(
+                self.metrics_registry, _http_operation(scope), "error"
+            )
+            raise
+        status = "success" if status_code is not None and status_code < 400 else "error"
+        _safe_record_request(self.metrics_registry, _http_operation(scope), status)
+
+
+def _instrument_ws_operations(
+    operations: dict, metrics_registry: ProxyMetrics
+) -> dict:
+    """给 WS 操作表套上只读请求计数；操作名与 HTTP 同名操作合并。"""
+    observed: dict = {}
+    for name, handler in operations.items():
+        operation = _WS_OPERATION_NAMES.get(name, name)
+
+        async def run(operation_id, meta, body, _handler=handler, _operation=operation):
+            try:
+                result = await _handler(operation_id, meta, body)
+            except Exception:
+                _safe_record_request(metrics_registry, _operation, "error")
+                raise
+            _safe_record_request(metrics_registry, _operation, "success")
+            return result
+
+        observed[name] = run
+    return observed
+
+
 @dataclass
 class AppRuntime:
     """一次运行期的全部资源。构造后由 `create_app` 绑定到路由。"""
@@ -76,6 +198,7 @@ class AppRuntime:
     executor: executor.Executor
     ws_operations: dict
     ws_endpoint: ws_endpoint.WsEndpoint
+    metrics: ProxyMetrics
     log_event: Callable[..., None]
     snapshot_interval: float = SNAPSHOT_INTERVAL
     idle_heartbeat_interval: float = IDLE_HEARTBEAT_INTERVAL
@@ -161,16 +284,20 @@ def create_runtime(
     encode=None,
     disk_usage_fn=None,
     clock=None,
+    metrics: ProxyMetrics | None = None,
 ) -> AppRuntime:
     """由已校验的 `ServerEnv` 构造一套独立运行期资源。不触碰启动检查与进程环境。"""
     sink = log_sink if log_sink is not None else AsyncLineSink()
+    metrics_registry = metrics if metrics is not None else ProxyMetrics()
 
     def log_event(event: str, **payload) -> None:
         for line in format_event(event, payload, _now()):
             sink.write_line(line)
 
     event_sink = on_event or log_event
-    tasks = task_duration.AudioDurationTaskStore()
+    tasks = task_duration.AudioDurationTaskStore(
+        on_terminal=metrics_registry.record_task_terminal
+    )
     artifact_store = ArtifactStore(
         env.audio_dir,
         env.retention,
@@ -184,6 +311,11 @@ def create_runtime(
     voices_proxy = build_voices_proxy(env)
 
     def pipeline_event(event: str, **payload) -> None:
+        try:
+            metrics_registry.record_event(event, **payload)
+        except Exception:
+            # 指标计数失败不得影响任务主流程。
+            pass
         task_id = payload.get("task_id")
         if event == "task_done" and isinstance(task_id, str):
             duration_sec = payload.get("audio_duration_sec")
@@ -251,12 +383,13 @@ def create_runtime(
         event_sink("artifact_deleted", task_id=task_id, files=deleted)
         return deleted
 
-    operations = ws_operations.build_operations(
+    raw_operations = ws_operations.build_operations(
         tasks_executor,
         ws_chunks,
         normalize_task_id=artifact_store.normalize_submit_task_id,
         delete_artifact=ws_delete_artifact,
     )
+    operations = _instrument_ws_operations(raw_operations, metrics_registry)
     endpoint = ws_endpoint.WsEndpoint(operations)
 
     runtime = AppRuntime(
@@ -271,6 +404,7 @@ def create_runtime(
         executor=tasks_executor,
         ws_operations=operations,
         ws_endpoint=endpoint,
+        metrics=metrics_registry,
         log_event=event_sink,
     )
     runtime_holder["runtime"] = runtime
@@ -295,6 +429,22 @@ def create_app(runtime: AppRuntime) -> FastAPI:
             runtime.close()
 
     app = FastAPI(title="TTS 异步代理服务", lifespan=lifespan)
+    app.add_middleware(_RequestMetricsMiddleware, metrics_registry=runtime.metrics)
+
+    @app.get("/metrics")
+    def metrics_endpoint():
+        """只读导出 Prometheus 文本指标；采集异常不向外抛错。"""
+        try:
+            content = runtime.metrics.render(
+                tasks=runtime.tasks,
+                artifact_store=artifacts,
+            )
+        except Exception:
+            content = ""
+        return Response(
+            content=content,
+            headers={"Content-Type": PROMETHEUS_CONTENT_TYPE},
+        )
 
     @app.get("/download/{file_name}")
     def download_artifact(file_name: str):
@@ -461,6 +611,7 @@ def create_app(runtime: AppRuntime) -> FastAPI:
     app.router.add_websocket_route(ws_endpoint.PATH, runtime.ws_endpoint.handle)
     app.state.runtime = runtime
     app.state.artifact_store = artifacts
+    app.state.metrics_endpoint = metrics_endpoint
     app.state.proxy_start_tts = proxy_start_tts
     app.state.download_artifact = download_artifact
     app.state.delete_artifacts = delete_artifacts
