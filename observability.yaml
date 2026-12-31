@@ -42,13 +42,13 @@ alerts:
   - id: async_proxy_quality_check_failures
     severity: warning
     for: 5m
-    expr: 'sum(increase(async_proxy_quality_check_failed_total[10m])) >= 5'
-    summary: '10 分钟内质量校验失败尝试达到 5 次，上游音频或文本可能异常'
+    expr: '(sum(increase(async_proxy_quality_check_failed_total[10m])) / (sum(increase(async_proxy_tasks_total[10m])) + 0.000001) > 0.05) and (sum(increase(async_proxy_tasks_total[10m])) >= 100)'
+    summary: '10 分钟内质量校验失败率超过 5% 且总任务数不少于 100，上游音频或文本可能异常'
   - id: async_proxy_service_error_rate_high
     severity: warning
     for: 5m
-    expr: 'sum(increase(service_requests_total{status="error"}[10m])) / (sum(increase(service_requests_total[10m])) + 0.000001) > 0.05'
-    summary: '10 分钟内服务请求错误率超过 5%'
+    expr: 'sum(increase(service_requests_total{project="asyncProxyServer",status="error"}[10m])) / (sum(increase(service_requests_total{project="asyncProxyServer"}[10m])) + 0.000001) > 0.05'
+    summary: 'asyncProxyServer 10 分钟内服务请求错误率超过 5%'
   - id: async_proxy_artifact_disk_high
     severity: warning
     for: 5m
@@ -67,5 +67,5 @@ alerts:
   - id: async_proxy_memory_high
     severity: warning
     for: 5m
-    expr: 'process_resident_memory_bytes > 2 * 1024 * 1024 * 1024'
-    summary: 'asyncProxyServer 进程 RSS 超过 2 GiB'
+    expr: 'process_resident_memory_bytes{project="asyncProxyServer"} > 8 * 1024 * 1024 * 1024'
+    summary: 'asyncProxyServer 进程 RSS 超过 8 GiB'

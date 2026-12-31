@@ -287,3 +287,59 @@ def test_observability_manifest_declares_scrape_logs_metrics_and_alerts():
     alert_ids = [entry["id"] for entry in manifest["alerts"]]
     assert alert_ids and len(alert_ids) == len(set(alert_ids))
     assert all(entry["severity"] in ("warning", "critical") for entry in manifest["alerts"])
+
+
+def _load_alerts() -> tuple[dict, dict[str, dict]]:
+    manifest = yaml.safe_load(
+        (_PROJECT_ROOT / "observability.yaml").read_text(encoding="utf-8")
+    )
+    return manifest, {entry["id"]: entry for entry in manifest["alerts"]}
+
+
+def test_observability_memory_alert_filters_project_label_and_uses_8gib_threshold():
+    manifest, alerts = _load_alerts()
+
+    project = manifest["project"]
+    alert = alerts["async_proxy_memory_high"]
+    expr = alert["expr"]
+    assert f'process_resident_memory_bytes{{project="{project}"}}' in expr
+    assert "8 * 1024 * 1024 * 1024" in expr
+    assert "2 * 1024 * 1024 * 1024" not in expr
+    assert "8 GiB" in alert["summary"]
+    assert alert["severity"] == "warning"
+    assert alert["for"]
+
+
+def test_observability_service_error_alert_filters_project_on_all_selectors():
+    import re
+
+    manifest, alerts = _load_alerts()
+
+    project = manifest["project"]
+    expr = alerts["async_proxy_service_error_rate_high"]["expr"]
+    selector_labels = re.findall(r"service_requests_total\{([^}]*)\}", expr)
+    assert len(selector_labels) == 2
+    assert expr.count("service_requests_total") == len(selector_labels)
+    assert all(f'project="{project}"' in labels for labels in selector_labels)
+    assert any('status="error"' in labels for labels in selector_labels)
+    assert "[10m]" in expr
+    assert "> 0.05" in expr
+
+
+def test_observability_quality_alert_requires_failure_rate_and_minimum_tasks():
+    manifest, alerts = _load_alerts()
+
+    project = manifest["project"]
+    alert = alerts["async_proxy_quality_check_failures"]
+    expr = alert["expr"]
+    assert "async_proxy_quality_check_failed_total" in expr
+    assert "async_proxy_tasks_total" in expr
+    assert expr.count("[10m]") == 3
+    assert "> 0.05" in expr
+    assert ">= 100" in expr
+    assert " and " in expr
+    assert ">= 5" not in expr
+    # async_proxy_* 是本服务专属指标，无需 project 过滤；确保没有被误加错标签。
+    assert f'project="{project}"' not in expr
+    assert alert["severity"] in ("warning", "critical")
+    assert alert["for"]
