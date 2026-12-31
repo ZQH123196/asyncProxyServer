@@ -27,7 +27,7 @@ def test_encode_opus_passes_configured_compression_level(monkeypatch, tmp_path):
     assert cmd[idx + 1] == "5"
     assert cmd[cmd.index("-ar") + 1] == str(OPUS_SAMPLE_RATE)
     assert cmd[cmd.index("-c:a") + 1] == "libopus"
-    assert cmd[cmd.index("-b:a") + 1] == "96k"
+    assert cmd[cmd.index("-b:a") + 1] == "48k"
     assert cmd[cmd.index("-application") + 1] == "audio"
     assert cmd[cmd.index("-vbr") + 1] == "on"
     assert cmd[-1] == opus_path

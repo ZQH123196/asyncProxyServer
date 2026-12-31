@@ -24,8 +24,8 @@ from tts_quality import (
 OPUS_SAMPLE_RATE = 48000
 """opus 产物采样率：与仓库交付音轨一致，显式钉住，不靠 libopus 隐式行为。"""
 
-OPUS_BITRATE = "96k"
-"""Opus 目标码率。"""
+OPUS_BITRATE = "48k"
+"""Opus 目标码率：与本地最终成品实测均码率约 46.4 kbps 对齐，跨国传输流量减半。"""
 
 FFMPEG_TIMEOUT_SECONDS = 300
 """单次 ffmpeg 编码超时（秒）。"""

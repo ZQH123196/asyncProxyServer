@@ -12,7 +12,7 @@
 
 同一套操作另有 WebSocket 入口，见下文「WebSocket 入口」。
 
-本服务只做异步代理与透传：所有请求都原样转发到 SGLang-Omni 的 OpenAI 兼容语音端点 `SGLANG_URL`，不读取 `model` 字段，不按模型名路由，也不转换请求体。产物经 ffmpeg 的 libopus 编码成 opus，采样率固定 48 kHz（`OPUS_SAMPLE_RATE`）。
+本服务只做异步代理与透传：所有请求都原样转发到 SGLang-Omni 的 OpenAI 兼容语音端点 `SGLANG_URL`，不读取 `model` 字段，不按模型名路由，也不转换请求体。产物经 ffmpeg 的 libopus 编码成 opus，采样率固定 48 kHz（`OPUS_SAMPLE_RATE`），目标码率 48 kbps（`OPUS_BITRATE`）。
 
 ### 上游透传
 
